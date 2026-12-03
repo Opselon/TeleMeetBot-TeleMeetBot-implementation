@@ -647,6 +647,60 @@ func (s *Session) clickContinueAsGuest() bool {
 	return false
 }
 
+// clickSignInWithGoogle clicks "Sign in with Google" on Google's sign-in
+// dialog (the sibling of "Continue as guest"). It is the ONLY correct
+// move when a Google cookie jar is stored: the dialog appears precisely
+// because Google wants an identity, and a guest click answers it with
+// no identity at all — the meeting then serves the blocked page, as the
+// 01:10 Tehran probe proved (sign-in forced before prejoin; no guest
+// flow exists for this meeting right now). The click hands Google the
+// seeded session: when it accepts the cookies, the dialog clears to a
+// signed-in prejoin; when it does not, the page falls through to the
+// sign-in screen and the login case fails fast with the honest reason.
+func (s *Session) clickSignInWithGoogle() bool {
+	meet := s.meetTab()
+	if meet == nil {
+		return false
+	}
+	res, err := meet.Timeout(4 * time.Second).Eval(`() => {
+  const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const els = Array.from(document.querySelectorAll('button, [role=button], div[role=button]'));
+  for (const el of els) {
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    const label = norm(el.getAttribute('aria-label') || "");
+    const text = norm(el.innerText || el.textContent || "");
+    if (label !== "sign in with google" && text !== "sign in with google" &&
+        !label.startsWith("sign in with google") && !text.startsWith("sign in with google")) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    try { el.scrollIntoView({block: 'center'}); } catch (e) {}
+    el.click();
+    return "sign in with google";
+  }
+  return "";
+}`)
+	if err != nil {
+		s.log.Warnf("[PIPELINE:meet] session %s: clickSignInWithGoogle eval error: %v", s.ID, err)
+		return false
+	}
+	if clicked := strings.TrimSpace(res.Value.Str()) != ""; clicked {
+		s.log.Infof("[PIPELINE:meet] session %s: clickSignInWithGoogle clicked \"Sign in with Google\"", s.ID)
+		return true
+	}
+	return false
+}
+
+// signinDialogAction chooses which button answers Google's sign-in
+// dialog: "signin-google" when a Google cookie jar is stored (the
+// dialog wants an identity, and the stored session is the one to offer),
+// "guest" when the bot has no stored identity at all.
+func (s *Session) signinDialogAction() string {
+	if len(s.googleCookies) > 0 {
+		return "signin-google"
+	}
+	return "guest"
+}
+
 // joinNowEnabled reports whether the prejoin screen currently offers a
 // clickable Join button: (present, enabled). A Join button that exists but
 // stays disabled after the name fill means Google has not enabled entry —

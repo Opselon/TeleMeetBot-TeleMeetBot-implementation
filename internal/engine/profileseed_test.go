@@ -293,3 +293,134 @@ func TestInjectGoogleCookiesFourteenCookieSeed(t *testing.T) {
 		}
 	}
 }
+
+// TestInjectGoogleCookiesPersistsSessionCookies is the regression test
+// for the s-e034ad8b sign-in loss: the real jar's session cookies (SID
+// and the corroborators) carry no expiry, so Chromium stored them as
+// session cookies and purged them on a graceful close — the profile
+// held the sign-in at launch and had lost it by the next one. The
+// injection must stamp session-scoped cookies with a bounded
+// persistent expiry (the value is the real session token; the expiry
+// is a client-side storage directive Google never sees), while cookies
+// that already carry an expiry keep their own.
+func TestInjectGoogleCookiesPersistsSessionCookies(t *testing.T) {
+	now := time.Now()
+	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
+	jar := []*proto.NetworkCookieParam{
+		{Name: "SID", Value: "TEST-SID", Domain: ".google.com", Path: "/", Secure: true, Expires: 0},
+		{Name: "HSID", Value: "TEST-HSID", Domain: ".google.com", Path: "/", Secure: true, Expires: 0},
+		{Name: "NID", Value: "TEST-NID", Domain: ".google.com", Path: "/", Secure: true, Expires: live},
+	}
+	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: jar}
+	page := &fakePageClient{sessionID: "page-session-1", getCookies: signedInReadBack(live)}
+	if err := s.injectGoogleCookies(page); err != nil {
+		t.Fatalf("seed must succeed: %v", err)
+	}
+	if len(page.setCookies) != 3 {
+		t.Fatalf("seeded %d cookies, want 3", len(page.setCookies))
+	}
+	for _, c := range page.setCookies {
+		switch c.Name {
+		case "SID", "HSID":
+			if c.Expires == 0 {
+				t.Fatalf("session cookie %s must be stamped with a persistent expiry, got 0", c.Name)
+			}
+			exp := time.Unix(int64(c.Expires), 0)
+			if exp.Before(now.Add(300*24*time.Hour)) || exp.After(now.Add(400*24*time.Hour)) {
+				t.Fatalf("session cookie %s expiry = %s, want ~%d days from now", c.Name, exp, sessionCookiePersistDays)
+			}
+		case "NID":
+			if c.Expires != live {
+				t.Fatalf("persistent cookie NID must keep its own expiry, got %v want %v", c.Expires, live)
+			}
+		}
+	}
+}
+
+// TestClassifyGoogleAccountPage pins the post-seed verification's
+// verdicts on the live page shapes the 2026-12-03 probe recorded: a
+// signed-in myaccount dashboard names the account, the account
+// chooser and the signed-out marketing page are both signed out (a
+// remembered "Signed out" tile is not a sign-in), and anything else is
+// unknown, never a verdict.
+func TestClassifyGoogleAccountPage(t *testing.T) {
+	cases := []struct {
+		name       string
+		url        string
+		body       string
+		wantStatus string
+		wantEmail  string
+		wantName   string
+	}{
+		{
+			name:       "signed-in myaccount dashboard",
+			url:        "https://myaccount.google.com/",
+			body:       "Google Account\nMehrad InanLu\nmehradinanlu@gmail.com\nWelcome to your Google Account",
+			wantStatus: "signed-in",
+			wantEmail:  "mehradinanlu@gmail.com",
+			wantName:   "Mehrad InanLu",
+		},
+		{
+			name:       "account chooser is signed out",
+			url:        "https://accounts.google.com/v3/signin/accountchooser?flowName=GlifWebSignIn",
+			body:       "Choose an account\nMehrad InanLu\nmehradinanlu@gmail.com\nSigned out\nUse another account",
+			wantStatus: "signed-out",
+		},
+		{
+			name:       "signed-out marketing page is signed out",
+			url:        "https://www.google.com/account/about/?hl=en-US",
+			body:       "Sign in to your Google Account, and get the most out of all the Google services you use.",
+			wantStatus: "signed-out",
+		},
+		{
+			name:       "myaccount without an identity is unknown",
+			url:        "https://myaccount.google.com/",
+			body:       "Loading…",
+			wantStatus: "unknown",
+		},
+		{
+			name:       "unexpected redirect is unknown",
+			url:        "https://consent.google.com/",
+			body:       "Before you continue to Google",
+			wantStatus: "unknown",
+		},
+		{
+			name:       "unparseable url is unknown",
+			url:        "://not a url",
+			body:       "",
+			wantStatus: "unknown",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, email, name := classifyGoogleAccountPage(tc.url, tc.body)
+			if status != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", status, tc.wantStatus)
+			}
+			if email != tc.wantEmail {
+				t.Fatalf("email = %q, want %q", email, tc.wantEmail)
+			}
+			if name != tc.wantName {
+				t.Fatalf("name = %q, want %q", name, tc.wantName)
+			}
+		})
+	}
+}
+
+// TestSigninDialogAction pins the dialog choice: with a stored Google
+// cookie jar the bot must offer the stored identity ("Sign in with
+// Google"), never a guest click — the guest path is a dead end for a
+// meeting that forces sign-in. Without any stored identity the guest
+// click is the only move there is.
+func TestSigninDialogAction(t *testing.T) {
+	now := time.Now()
+	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
+	withJar := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieJar(live)}
+	if got := withJar.signinDialogAction(); got != "signin-google" {
+		t.Fatalf("with a stored jar, dialog action = %q, want %q", got, "signin-google")
+	}
+	guest := &Session{ID: "s-test", log: dummyLogger{}}
+	if got := guest.signinDialogAction(); got != "guest" {
+		t.Fatalf("without a stored jar, dialog action = %q, want %q", got, "guest")
+	}
+}

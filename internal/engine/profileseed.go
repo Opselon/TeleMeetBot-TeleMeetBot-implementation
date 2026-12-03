@@ -1,13 +1,38 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/go-rod/rod/lib/proto"
 )
+
+// googleIdentity is the Google account Google itself shows as signed in
+// in this session's browser (from the post-seed verification, never from
+// the jar's file name or the OAuth profile, which may name a different
+// account than the cookies actually sign in as).
+type googleIdentity struct {
+	Name  string
+	Email string
+}
+
+// sessionCookiePersistDays bounds the persistent expiry given to a jar
+// cookie that has none. Such a cookie is session-scoped in Chromium: it
+// works while the browser is alive and is purged on a graceful close, so
+// the "persistent profile" never actually held the sign-in — live proof
+// 2026-12-03: SID was present in the profile at launch (21:36:44Z) and
+// gone from the profile's cookie store after that session closed cleanly
+// (21:45Z probe: no SID/HSID/SSID/SAPISID/APISID at all). The value is
+// the real session token — the expiry is only a client-side storage
+// directive Google never sees — so stamping a bounded expiry at
+// injection time is what makes the profile keep the sign-in it was
+// seeded with. The jar itself is untouched: the next launch re-seeds
+// from the jar and re-stamps.
+const sessionCookiePersistDays = 365
 
 // Seeding the persistent profile with the user's own Google sign-in.
 //
@@ -112,7 +137,30 @@ func (s *Session) injectGoogleCookies(c proto.Client) error {
 	if _, ok := c.(proto.Sessionable); !ok {
 		return errors.New("refusing to inject Google cookies on a browser target: the Network domain is not implemented there — inject on a page target instead (the stored cookies are unchanged)")
 	}
-	if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(c); err != nil {
+	// Session-scoped jar cookies (no expiry) would be purged from the
+	// profile the moment this browser closes cleanly, so the next launch
+	// would open signed out and only the re-seed would save it. Stamp
+	// them with a bounded persistent expiry: the value is the real
+	// session token and the expiry is a client-side storage directive
+	// Google never sees. Persistent jar cookies keep their own expiry.
+	params := make([]*proto.NetworkCookieParam, 0, len(s.googleCookies))
+	sessionScoped := 0
+	persistUntil := proto.TimeSinceEpoch(float64(time.Now().Add(sessionCookiePersistDays * 24 * time.Hour).Unix()))
+	for _, p := range s.googleCookies {
+		if p == nil {
+			continue
+		}
+		cp := *p
+		if cp.Expires == 0 {
+			cp.Expires = persistUntil
+			sessionScoped++
+		}
+		params = append(params, &cp)
+	}
+	if sessionScoped > 0 {
+		s.logger().Infof("[PIPELINE:googleauth] session %s: %d stored Google cookie(s) have no expiry; stamping a %d-day persistent expiry so the profile keeps the sign-in after this browser closes", s.ID, sessionScoped, sessionCookiePersistDays)
+	}
+	if err := (proto.NetworkSetCookies{Cookies: params}).Call(c); err != nil {
 		// Fail closed: a signed-in join whose cookies cannot even be
 		// injected must not proceed as a guest — the user asked for
 		// signed-in and would otherwise be let in (or refused) under
@@ -175,4 +223,132 @@ func (s *Session) verifySeededCookiesInContext(c proto.Client) error {
 		return fmt.Errorf("seeded Google cookies are not present in the meet tab after injection (missing: %s); if the stored cookies have expired, re-export them via /account", strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// googleSessionVerdict is the outcome of asking Google itself whether
+// this browser is signed in. signedIn is true only when Google showed
+// the signed-in account; conclusive is false when the check itself
+// could not run or could not be read (navigation/CDP failure) — that
+// is unknown, not proof of a rejection, and the caller must not fail
+// the launch on it. err carries the check failure for the log line.
+type googleSessionVerdict struct {
+	signedIn   bool
+	conclusive bool
+	identity   googleIdentity
+	err        error
+}
+
+// classifyGoogleAccountPage reads one Google account page the way the
+// probe does: by URL first, then by the identity on it. It is pure so
+// the live page shapes stay pinned in tests.
+//
+//   - myaccount.google.com showing the account (an email on the page)
+//     is signed in.
+//   - accounts.google.com (the sign-in / account chooser) is signed
+//     out: Google only serves the chooser to a browser with no live
+//     session. A remembered account tile ("Signed out") is not a
+//     sign-in.
+//   - google.com/account/about/ is the signed-out marketing page
+//     myaccount redirects to.
+//   - anything else (a consent screen, an unexpected redirect) is
+//     unknown: the check could not decide, and must not be read as
+//     either verdict.
+func classifyGoogleAccountPage(pageURL, bodyText string) (status string, email, name string) {
+	u, err := url.Parse(strings.ToLower(strings.TrimSpace(pageURL)))
+	if err != nil {
+		return "unknown", "", ""
+	}
+	host := u.Host
+	switch {
+	case strings.Contains(host, "accounts.google.com"):
+		return "signed-out", "", ""
+	case host == "www.google.com" && strings.HasPrefix(strings.Trim(u.Path, "/"), "account/about"):
+		return "signed-out", "", ""
+	case host == "myaccount.google.com":
+		if name, email := identityFromAccountText(bodyText); email != "" {
+			return "signed-in", email, name
+		}
+		return "unknown", "", ""
+	default:
+		return "unknown", "", ""
+	}
+}
+
+// identityFromAccountText pulls the signed-in identity out of a Google
+// account page's rendered text: the first email address on the page,
+// with the display name taken from the line above it (the account chip
+// renders "Name\nemail"). Names and emails are the user's own account
+// identity, already shown to him in /account; they are never cookie
+// values.
+func identityFromAccountText(text string) (name, email string) {
+	email = addProfileEmailRe.FindString(text)
+	if email == "" {
+		return "", ""
+	}
+	lines := strings.Split(text, "\n")
+	for i, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if strings.Contains(ln, email) && i > 0 {
+			if cand := strings.TrimSpace(lines[i-1]); cand != "" && len(cand) < 100 && !strings.Contains(cand, "@") {
+				name = cand
+			}
+			break
+		}
+	}
+	return name, email
+}
+
+// verifyGoogleSession asks Google itself whether this browser is signed
+// in, on a scratch tab to myaccount.google.com — after the jar was
+// seeded and read back, before the Meet tab ever loads. The read-back
+// in verifySeededCookiesInContext only proves the cookies sit in
+// Chromium's store; it cannot prove Google accepts them, and the live
+// session s-e034ad8b proved the difference: 14 cookies "seeded and
+// verified" in the tab, yet Google served the signed-out blocked page
+// from the first observation and the sign-in dialog on a later
+// re-entry. A signed-out verdict fails the launch fast and honestly
+// instead of burning the whole join timeout on a gate that can never
+// lift; an inconclusive check warns and lets the Meet flow — the ground
+// truth — decide.
+func (s *Session) verifyGoogleSession() googleSessionVerdict {
+	if s.browser == nil {
+		return googleSessionVerdict{err: errors.New("no browser available for the sign-in check")}
+	}
+	p, err := newPage(s.browser, s.mgr.browserCfg)
+	if err != nil {
+		return googleSessionVerdict{err: fmt.Errorf("open sign-in check tab: %w", err)}
+	}
+	p = s.bindPageCtx(p)
+	defer func() {
+		// Never let a failed scratch-tab close break the verdict: the
+		// check already ran, and a page close raising through rod must
+		// not mask it.
+		defer func() { _ = recover() }()
+		_ = p.Close()
+	}()
+	if err := p.Timeout(20 * time.Second).Navigate("https://myaccount.google.com/"); err != nil {
+		return googleSessionVerdict{err: fmt.Errorf("load myaccount.google.com: %w", err)}
+	}
+	_ = p.WaitLoad()
+	time.Sleep(1500 * time.Millisecond)
+	res, err := p.Timeout(5 * time.Second).Eval(`() => JSON.stringify({url: location.href, text: (document.body ? document.body.innerText : "").slice(0, 4000)})`)
+	if err != nil || res == nil {
+		return googleSessionVerdict{err: fmt.Errorf("read sign-in check page: %v", err)}
+	}
+	var snap struct {
+		URL  string `json:"url"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(res.Value.Str()), &snap); err != nil {
+		return googleSessionVerdict{err: fmt.Errorf("parse sign-in check page: %w", err)}
+	}
+	status, email, name := classifyGoogleAccountPage(snap.URL, snap.Text)
+	switch status {
+	case "signed-in":
+		return googleSessionVerdict{signedIn: true, conclusive: true, identity: googleIdentity{Name: name, Email: email}}
+	case "signed-out":
+		return googleSessionVerdict{signedIn: false, conclusive: true}
+	default:
+		return googleSessionVerdict{err: fmt.Errorf("myaccount page was inconclusive (url=%s)", snap.URL)}
+	}
 }

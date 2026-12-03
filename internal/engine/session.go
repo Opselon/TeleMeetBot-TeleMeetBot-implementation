@@ -193,6 +193,13 @@ type Session struct {
 	// them between sessions, so a launch without a re-import still opens
 	// signed in. See profileseed.go.
 	googleCookies []*proto.NetworkCookieParam
+	// googleIdentity is the Google account Google itself showed as signed
+	// in when the post-seed verification ran (empty when the session was
+	// never verified, or the check was inconclusive). It is the identity
+	// the join actually runs under — which may differ from the OAuth
+	// profile or the jar's file name — so the timeout error can name it
+	// instead of guessing.
+	googleIdentity googleIdentity
 	// owner is the sanitised owner key (Telegram user id) for the persistent
 	// Chromium profile. It rides on the session — never on a manager-wide
 	// field — so two users' concurrent launches cannot swap profiles.
@@ -1934,6 +1941,25 @@ func (s *Session) openMeet() error {
 			return err
 		}
 		s.log.Infof("[PIPELINE:googleauth] session %s: %d Google cookies seeded and verified in the meet tab", s.ID, len(s.googleCookies))
+		// The read-back above only proves the cookies sit in Chromium's
+		// store — it cannot prove Google accepts them. Session
+		// s-e034ad8b proved the difference: 14 cookies "seeded and
+		// verified", yet Google served the signed-out blocked page from
+		// the first observation. Ask Google itself before the Meet tab
+		// loads: a signed-out verdict fails the launch fast instead of
+		// burning the whole join timeout on a gate that can never lift,
+		// and the verified identity is what the join actually runs
+		// under, so a later refusal can name it.
+		verdict := s.verifyGoogleSession()
+		switch {
+		case verdict.conclusive && !verdict.signedIn:
+			return errors.New("Google rejected the stored Google session cookies: the browser is signed out at accounts.google.com after seeding, so no account is signed in for this join. Re-add the profile via /account with the Google account that owns this meeting — the bot will not join as a guest")
+		case verdict.conclusive && verdict.signedIn:
+			s.googleIdentity = verdict.identity
+			s.log.Infof("[PIPELINE:googleauth] session %s: Google confirms signed in as %s (%s)", s.ID, verdict.identity.Name, verdict.identity.Email)
+		default:
+			s.log.Warnf("[PIPELINE:googleauth] session %s: could not confirm the Google sign-in against accounts.google.com (%v); continuing — the Meet flow is the ground truth", s.ID, verdict.err)
+		}
 	}
 	if err := p.Timeout(60 * time.Second).Navigate(s.MeetURL); err != nil {
 		return fmt.Errorf("load meet link: %w", err)
@@ -2365,24 +2391,49 @@ func (s *Session) joinMeeting() error {
 			}
 		case "signin-dialog":
 			// Google's sign-in dialog, served to signed-out guests before
-			// (or over) the prejoin screen. The ONLY correct move is
-			// "Continue as guest": filling the name or clicking Join while
-			// the dialog is present is a click Google ignores — the page
-			// then serves the blocked screen and the loop waits out a gate
-			// that can never lift (session s-6b7d9068). So the name fill
-			// and the Join click are both forbidden here; the click is
-			// verified by a fresh re-classification, and a dialog that
-			// swallows maxSigninClicks clicks fails fast with the honest
-			// reason instead of looping until the deadline.
+			// (or over) the prejoin screen. Which button answers it
+			// depends on whether the bot has an identity to offer: with
+			// a stored Google cookie jar the ONLY correct move is
+			// "Sign in with Google" — a guest click answers an identity
+			// demand with no identity, and the page then serves the
+			// blocked screen and the loop waits out a gate that can never
+			// lift (session s-e034ad8b, and the 01:10 Tehran probe that
+			// found sign-in forced before prejoin with no guest flow at
+			// all). Without a jar the guest click is the only move there
+			// is. Either way, filling the name or clicking Join while
+			// the dialog is present is forbidden: Google ignores a Join
+			// click made before an identity is established. The click
+			// is verified by a fresh re-classification, and a dialog
+			// that swallows maxSigninClicks clicks fails fast with the
+			// honest reason instead of looping until the deadline.
 			resetClick()
 			if signinSince.IsZero() {
 				signinSince = time.Now()
 			}
-			s.setState(StateJoining, "[4/6] Google asks how to join — continuing as a guest…")
-			clicked := s.clickContinueAsGuest()
+			action := s.signinDialogAction()
+			var clicked bool
+			var actionLabel string
+			if action == "signin-google" {
+				s.setState(StateJoining, "[4/6] Google asks how to join — signing in with the stored Google account…")
+				actionLabel = "Sign in with Google"
+				clicked = s.clickSignInWithGoogle()
+				if !clicked {
+					// The Google button is not clickable where the
+					// classifier can see it: fall back to the guest
+					// button rather than stalling the episode (the
+					// login case fails fast if the guest path leads
+					// back to a sign-in demand).
+					actionLabel = "Continue as guest"
+					clicked = s.clickContinueAsGuest()
+				}
+			} else {
+				s.setState(StateJoining, "[4/6] Google asks how to join — continuing as a guest…")
+				actionLabel = "Continue as guest"
+				clicked = s.clickContinueAsGuest()
+			}
 			signinClicks++
 			if !clicked {
-				s.log.Warnf("[PIPELINE:meet] session %s: sign-in dialog present but no \"Continue as guest\" button could be clicked (attempt %d/%d)", s.ID, signinClicks, maxSigninClicks)
+				s.log.Warnf("[PIPELINE:meet] session %s: sign-in dialog present but no sign-in button could be clicked (attempt %d/%d)", s.ID, signinClicks, maxSigninClicks)
 			}
 			// Verify the dialog is gone before doing anything else: a
 			// fresh classification, not an assumption. Meet needs a beat
@@ -2392,10 +2443,10 @@ func (s *Session) joinMeeting() error {
 			}
 			afterStage, afterInfo := s.meetStage()
 			lastStage = afterStage
-			s.log.Infof("[PIPELINE:meet] session %s: after \"Continue as guest\" (click %d): fresh stage=%s %q", s.ID, signinClicks, afterStage, afterInfo)
+			s.log.Infof("[PIPELINE:meet] session %s: after %q (click %d): fresh stage=%s %q", s.ID, actionLabel, signinClicks, afterStage, afterInfo)
 			if afterStage == "signin-dialog" {
 				if signinClicks >= maxSigninClicks {
-					return fmt.Errorf("meet join failed: Google's sign-in dialog would not dismiss — \"Continue as guest\" had no effect after %d clicks in %s (the dialog may render where the bot cannot click it). the guest name was never filled and Join was never clicked behind the dialog", signinClicks, time.Since(signinSince).Round(time.Second))
+					return fmt.Errorf("meet join failed: Google's sign-in dialog would not dismiss — %q had no effect after %d clicks in %s (the dialog may render where the bot cannot click it). the guest name was never filled and Join was never clicked behind the dialog", actionLabel, signinClicks, time.Since(signinSince).Round(time.Second))
 				}
 				pace = 2 * time.Second
 			} else {
@@ -2526,6 +2577,24 @@ func (s *Session) joinMeeting() error {
 		waited := deadline.Sub(hostWaitStarted).Round(time.Second)
 		if sawHostNotStarted {
 			return fmt.Errorf("timed out waiting %s for the meeting to accept guests (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google said the meeting hadn't started — the meeting opener must be inside the call with the account that created the link; the bot joins automatically the moment the room opens", waited, timeout, admitWait, reloadCount, lastBlockedInfo)
+		}
+		if len(s.googleCookies) > 0 {
+			// A Google account IS connected, so "connect one via
+			// /account" would be a lie: say which account the join
+			// actually ran under (verified against Google before
+			// joining, when the check ran) and what to do about it.
+			// The meeting may expect a different account than the one
+			// stored, or Google may have rejected this browser — either
+			// way the stored profile is the thing to fix, not the host.
+			who := "the stored Google account"
+			if s.googleIdentity.Email != "" {
+				if s.googleIdentity.Name != "" {
+					who = fmt.Sprintf("%s (%s)", s.googleIdentity.Name, s.googleIdentity.Email)
+				} else {
+					who = s.googleIdentity.Email
+				}
+			}
+			return fmt.Errorf("timed out waiting %s for the meeting to accept entry (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google kept refusing entry even though the session was signed in as %s. The meeting may expect a different Google account than the one stored, or Google rejected this browser: re-add the profile via /account with the Google account that owns this meeting link", waited, timeout, admitWait, reloadCount, lastBlockedInfo, who)
 		}
 		return fmt.Errorf("timed out waiting %s for the meeting to accept guests (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google kept refusing guest entry without saying the meeting hadn't started — the host may not have started the meeting yet, or guests may need an invitation or admission; if the room is already open, connect a Google account via /account: Meet sometimes refuses guests that are not signed in", waited, timeout, admitWait, reloadCount, lastBlockedInfo)
 	}
