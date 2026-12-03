@@ -2244,9 +2244,9 @@ func (s *Session) joinMeeting() error {
 			resetClick()
 			extendWaitForHost()
 			if kind == "host-not-started" {
-				s.setState(StateWaitingForAdmission, "[4/6] Meeting hasn't started yet: waiting for the host to start it")
+				s.setState(StateWaitingForAdmission, "[4/6] Meeting hasn't started yet: waiting for host to start it")
 			} else {
-				s.setState(StateWaitingForAdmission, "[4/6] Google won't let guests in yet — waiting for the host gate to lift")
+				s.setState(StateWaitingForAdmission, "[4/6] Google won't let guests in yet — waiting for host to let guests in")
 			}
 			// The blocked page also bounces back to Meet's home screen
 			// after ~60 s, so re-request entry on a bounded cadence
