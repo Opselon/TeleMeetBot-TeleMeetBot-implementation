@@ -27,13 +27,12 @@ type launchOptions struct {
 	browser  BrowserConfig
 	meet     MeetOptions
 	userData string
-	// keepUserData keeps userData on close instead of deleting it. It is set
-	// only for a persistent per-user profile (see applyPersistentProfile):
-	// the profile IS the user's own browser — its cookie store is where the
-	// imported Google sign-in lives between sessions — so wiping it at the
-	// end of a session would silently un-sign every next launch. A throwaway
-	// temp profile keeps keepUserData false and is still deleted, so a
-	// crashed or abandoned session cannot fill the disk with dead profiles.
+	// keepUserData keeps userData on close instead of deleting it. It is
+	// RETIRED: it used to be set only for a persistent per-user profile,
+	// and persistent profiles are gone — every session launches on a
+	// throwaway temp profile that is always deleted on close. The field
+	// stays so launchBrowser's close path keeps compiling; nothing sets
+	// it any more.
 	keepUserData bool
 	// forMeet marks a real meeting session. Such a launch never runs without
 	// a GL context (see gpuMode): Meet needs WebGL to publish presentation

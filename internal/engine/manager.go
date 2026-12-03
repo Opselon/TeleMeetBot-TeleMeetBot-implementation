@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"github.com/go-rod/rod"
-	"github.com/go-rod/rod/lib/proto"
 
+	"github.com/Opselon/TeleMeetBot/internal/googleauth"
 	mediateam "github.com/Opselon/TeleMeetBot/internal/media"
 	"github.com/Opselon/TeleMeetBot/internal/netcap"
 )
@@ -58,17 +58,17 @@ type BrowserConfig struct {
 	// WarmUp pre-launches one idle Chromium at manager start so the first
 	// session skips the cold browser start.
 	WarmUp bool
-	// ProfileDir, when set, makes every session of ONE user reuse the same
-	// Chromium user-data-dir under <ProfileDir>/<owner>/ instead of a fresh
-	// temp profile. Cookies, storage and the Google sign-in then survive
-	// across sessions, so Google's CDN and Meet see a browser with history
-	// instead of a brand-new one. Empty keeps the historical per-session
-	// throwaway profile. Same trust boundary as user-profiles/<tgid>/: one
-	// directory per user, never shared. The directory is kept when the
-	// session ends (launchBrowser deletes only throwaway temp profiles)
-	// and is seeded at every launch from the Google cookies imported in
-	// /account — the encrypted jar is the source of truth, the profile is
-	// the cache. See profileseed.go.
+	// ProfileDir is RETIRED and ignored: it used to make every session of
+	// ONE user reuse the same Chromium user-data-dir under
+	// <ProfileDir>/<owner>/, so the Google sign-in survived across
+	// sessions. That design is what made every re-add a no-op — the
+	// sign-in browser read the stale seeded cookies back from the
+	// shared profile and exported them as a fresh sign-in — so
+	// persistent profiles are gone: every session launches on a
+	// throwaway temp profile and injects the cookie string fresh (the
+	// 9router model; see profileseed.go). The field stays so existing
+	// configs keep parsing; its value is never used. The config's
+	// default (<data_dir>/browser-profiles) is likewise inert.
 	ProfileDir string
 }
 
@@ -226,13 +226,15 @@ type StartRequest struct {
 	// GuestName optionally overrides the configured default Meet guest name.
 	GuestName string
 	// GoogleCookies injects authenticated Google account cookies into the session context.
-	GoogleCookies []*proto.NetworkCookieParam
-	// Owner tags the user the session belongs to. It is used as the Chromium
-	// profile directory name when browser.profile_dir is configured, so one
-	// user's cookies, storage and Google sign-in survive across sessions and
-	// two users never share a profile. Pass a stable identifier (a Telegram
-	// user id is ideal). Sanitised at the boundary; empty keeps the historical
-	// throwaway temp profile.
+	// It is a cookie STRING ("name=value; name=value", the 9router form),
+	// re-rendered from the encrypted jar at every launch and injected
+	// fresh into the session's own throwaway browser context — never
+	// into a persistent profile. Empty means a guest join.
+	GoogleCookies string
+	// Owner tags the user the session belongs to (a Telegram user id is
+	// ideal). It used to select the owner's persistent Chromium profile
+	// directory; persistent profiles are retired, so it is now only an
+	// audit tag carried on the session. Sanitised at the boundary.
 	Owner string
 	// Volume overrides the configured default player volume (1-100; 0 = global default).
 	Volume int
@@ -307,7 +309,8 @@ type Manager struct {
 	// so a second user's Start could hand the first user's session the
 	// second user's profile. The owner now rides on the Session itself
 	// (Session.owner) and is passed to acquireBrowser by the session that
-	// owns the launch. See applyPersistentProfile.
+	// owns the launch. (Persistent profiles themselves are retired too:
+	// see BrowserConfig.ProfileDir.)
 }
 
 // ErrGoogleCookiesExpired is returned by Start when the request carries
@@ -316,25 +319,23 @@ type Manager struct {
 // session must never silently fall back to a guest join.
 var ErrGoogleCookiesExpired = errors.New("stored Google cookies are expired or incomplete; please re-export them from your browser via /account")
 
-// validGoogleCookies drops expired cookies from the request jar. It
-// returns false when the required session cookie (SID) is missing or
-// expired — the jar cannot sign the bot in any more.
-func validGoogleCookies(cookies []*proto.NetworkCookieParam, now time.Time) ([]*proto.NetworkCookieParam, bool) {
-	var kept []*proto.NetworkCookieParam
-	sidOK := false
-	for _, c := range cookies {
-		if c == nil || strings.TrimSpace(c.Name) == "" {
-			continue
-		}
-		if c.Expires != 0 && !time.Unix(int64(c.Expires), 0).After(now) {
-			continue
-		}
-		kept = append(kept, c)
-		if c.Name == "SID" {
-			sidOK = true
+// validGoogleCookieString parses a cookie string and returns its
+// canonical form (the session set, in canonical order). It returns
+// false when the string has no SID — the jar cannot sign the bot in
+// any more. The string carries no expiry (9router form), so expiry is
+// enforced where the string is rendered from the jar
+// (googleauth.LoadCookieString), not here.
+func validGoogleCookieString(s string) (string, bool) {
+	parsed, err := googleauth.ParseCookieString([]byte(s))
+	if err != nil {
+		return "", false
+	}
+	for _, c := range parsed {
+		if c.Name == "SID" && c.Value != "" {
+			return parsed.SessionCookies().CookieString(), true
 		}
 	}
-	return kept, sidOK
+	return "", false
 }
 
 // warmBrowser holds a pre-launched, idle browser waiting for a session.
@@ -645,13 +646,13 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 		return nil, fmt.Errorf("%w: install yt-dlp or set download.enabled to use Download & Stream", ErrDownloadUnavailable)
 	}
 
-	// Signed-in was requested: the jar must still be able to sign in.
-	// An expired/missing SID fails the launch HERE, before Chromium even
+	// Signed-in was requested: the string must still be able to sign in.
+	// A string without SID fails the launch HERE, before Chromium even
 	// starts — never a silent guest join, never a session that looks
 	// signed-in until Google refuses it at the door.
 	googleCookies := req.GoogleCookies
-	if len(googleCookies) > 0 {
-		kept, ok := validGoogleCookies(googleCookies, time.Now())
+	if googleCookies != "" {
+		kept, ok := validGoogleCookieString(googleCookies)
 		if !ok {
 			return nil, ErrGoogleCookiesExpired
 		}
@@ -812,9 +813,10 @@ func (m *Manager) SetEgressOverride(proxy string, meetViaProxy bool) {
 }
 
 func (m *Manager) acquireBrowser(owner string) (*rod.Browser, func(), error) {
+	// owner is retained for call-site compatibility; sessions no longer
+	// use persistent profiles, so it selects nothing here.
 	opts := launchOptions{browser: m.browserCfg, meet: m.meetCfg, forMeet: true}
 	m.applyMediaEgress(&opts)
-	m.applyPersistentProfile(&opts, owner)
 
 	if !m.browserCfg.PerSession {
 		m.sharedMu.Lock()
@@ -867,11 +869,11 @@ func (m *Manager) acquireBrowser(owner string) (*rod.Browser, func(), error) {
 		}, nil
 	}
 
-	// Per-session mode: the persistent profile, when it applied, already
-	// set opts.userData — a temp dir here used to OVERWRITE it
-	// unconditionally, so the "persistent profile" never survived a launch
-	// in the default per-session configuration. Only fall back to a
-	// throwaway temp profile when no persistent one was resolved.
+	// Per-session mode: every session gets a throwaway temp profile —
+	// persistent profiles are retired (see profileseed.go). The temp
+	// dir is created here and deleted on close, so nothing about the
+	// sign-in is expected to survive the session: the next launch
+	// re-injects the cookie string from the jar.
 	if opts.userData == "" {
 		dir, err := tempProfileDir()
 		if err != nil {
@@ -950,30 +952,6 @@ func (m *Manager) applyMediaEgress(opts *launchOptions) {
 	// Every configured egress lost at least once: keep the configured one so
 	// the session still has a route, and say so instead of failing silently.
 	m.log.Warnf("[PIPELINE:browser] primary media egress %s is blocked and no unblocked alternative is configured; keeping it", configured)
-}
-
-// applyPersistentProfile points this launch at the owning user's persistent
-// Chromium profile when browser.profile_dir is configured. The owner comes
-// from the session the launch is for; with no owner or no configured root
-// the launch keeps the historical throwaway temp profile. A shared browser
-// (per_session=false) never gets a persistent profile: one Chromium process
-// would serve every user from the first owner's directory.
-func (m *Manager) applyPersistentProfile(opts *launchOptions, owner string) {
-	if !m.browserCfg.PerSession {
-		return
-	}
-	owner = strings.TrimSpace(owner)
-	if owner == "" {
-		return
-	}
-	if dir, ok := persistentProfileDir(m.browserCfg.ProfileDir, owner); ok {
-		opts.userData = dir
-		// The profile is the user's own browser: keep it on close so the
-		// seeded sign-in survives. Without this flag launchBrowser's close
-		// deleted the directory at the end of every session, and the
-		// "persistent profile" never survived a launch.
-		opts.keepUserData = true
-	}
 }
 
 // WarmUp pre-launches one idle Chromium so the next session skips the cold
@@ -1186,37 +1164,6 @@ func tempProfileDir() (string, error) {
 		return "", err
 	}
 	return os.MkdirTemp(filepath.Join(base, "telemeetbot"), "profile-*")
-}
-
-// persistentProfileDir returns the Chromium user-data-dir one owner reuses
-// across sessions: <root>/<owner>/, created 0700. The owner key comes from the
-// session's lease owner (owner-<session-id> by default; the bot layer overrides
-// it with the Telegram user id), so two users never share a profile directory —
-// the same isolation user-profiles/<tgid>/ uses for OAuth state. An empty root
-// or owner keeps the historical throwaway profile (the temp dir), so the flag
-// stays strictly opt-in and never breaks a deployment that did not configure it.
-func persistentProfileDir(root, owner string) (string, bool) {
-	root = strings.TrimSpace(root)
-	owner = strings.TrimSpace(owner)
-	if root == "" || owner == "" {
-		return "", false
-	}
-	// The owner key is an identifier, never a path: collapse anything a caller
-	// might smuggle in so the profile cannot escape the root.
-	clean := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, strings.ToLower(owner))
-	if clean == "" {
-		return "", false
-	}
-	dir := filepath.Join(root, clean)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", false
-	}
-	return dir, true
 }
 
 // filepathIsAbs / filepathDir / filepathAbs are thin wrappers so the engine

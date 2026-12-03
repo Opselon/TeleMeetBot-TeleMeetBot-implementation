@@ -187,12 +187,14 @@ type Session struct {
 	// expiryWarned avoids repeating the "media expired" notice on the card.
 	expiryWarned bool
 
-	// googleCookies holds authenticated Google account cookies injected for this session.
-	// They are re-seeded from the encrypted jar at every launch (the jar is
-	// the source of truth); the persistent profile is the cache that keeps
-	// them between sessions, so a launch without a re-import still opens
-	// signed in. See profileseed.go.
-	googleCookies []*proto.NetworkCookieParam
+	// googleCookies holds the stored Google session as a cookie string
+	// ("name=value; name=value", the 9router form), re-rendered from the
+	// encrypted jar at every launch and injected fresh into this
+	// session's own throwaway browser context. It is the ONLY thing
+	// that signs the bot in: there is no persistent profile any more,
+	// and nothing about the sign-in is expected to survive in
+	// Chromium's on-disk store. See profileseed.go.
+	googleCookies string
 	// googleIdentity is the Google account Google itself showed as signed
 	// in when the post-seed verification ran (empty when the session was
 	// never verified, or the check was inconclusive). It is the identity
@@ -814,10 +816,12 @@ func (s *Session) run() {
 	// domain is not implemented on the browser target, so a
 	// Network.setCookies call on *rod.Browser always fails with -32601
 	// ("'Network.setCookies' wasn't found") even though the stored
-	// cookies are fine. The jar is seeded in openMeet() instead, on the
-	// Meet tab's page target — and the tab shares the profile's cookie
-	// store, so the sign-in still persists in the profile for the next
-	// launch. See injectGoogleCookies in profileseed.go.
+	// cookies are fine. The cookie string is seeded in openMeet()
+	// instead, on the Meet tab's page target — into this session's own
+	// throwaway browser context, never into a persistent profile: the
+	// sign-in lives exactly as long as this browser, and the next
+	// launch re-injects from the jar. See injectGoogleCookies in
+	// profileseed.go.
 
 	// Skippable ads: the monitor watches the media tab from the moment it
 	// exists, so a pre-roll is dismissed before it ever reaches the share.
@@ -1901,10 +1905,15 @@ func (s *Session) injectYouTubeCookies(p *rod.Page) error {
 // hasPersistentProfile reports whether this session launches Chromium on
 // the owner's persistent user-data-dir instead of a throwaway temp profile
 // (and therefore must never take a pre-warmed browser).
+//
+// RETIRED: persistent profiles are gone (see profileseed.go — the stale
+// profile is what made every re-add a no-op). Every session launches on
+// a throwaway temp profile and injects the cookie string fresh, so this
+// always returns false and sessions may take the warm browser — the
+// 9router lease analogue: the process is reused, the profile is fresh,
+// the cookies are injected per session.
 func (s *Session) hasPersistentProfile() bool {
-	return s.mgr != nil && strings.TrimSpace(s.owner) != "" &&
-		strings.TrimSpace(s.mgr.browserCfg.ProfileDir) != "" &&
-		s.mgr.browserCfg.PerSession
+	return false
 }
 
 // openMeet loads the Meet page.
@@ -1924,23 +1933,22 @@ func (s *Session) openMeet() error {
 	if _, err := p.EvalOnNewDocument(meetPeerHookJS()); err != nil {
 		s.log.Warnf("[PIPELINE:publish] session %s: install publisher hook: %v", s.ID, err)
 	}
-	if len(s.googleCookies) > 0 {
-		// The persistent profile is the cache, the encrypted jar is the
-		// source of truth: the profile may already hold the sign-in from
-		// an earlier session (a second launch without a re-import), and
-		// the re-injection below repairs it when it does not. The read
-		// runs on the page target: the Network domain is not
-		// implemented on the browser target, so the same read on
-		// *rod.Browser always fails and the check never worked there.
-		if s.profileAlreadySignedIn(p) {
-			s.log.Infof("[PIPELINE:googleauth] session %s: persistent profile already holds the signed-in Google session; re-seeding %d stored cookies from the jar", s.ID, len(s.googleCookies))
-		} else {
-			s.log.Infof("[PIPELINE:googleauth] session %s: seeding %d Google session cookies into the meet tab", s.ID, len(s.googleCookies))
-		}
+	if s.googleCookies != "" {
+		// The cookie string is the source of truth, re-rendered from
+		// the encrypted jar at launch: it is injected fresh into this
+		// session's own throwaway browser context. There is no
+		// persistent profile to "already hold" the sign-in any more —
+		// that read was the trap that made every re-add a no-op — so
+		// the injection always runs, on the page target: the Network
+		// domain is not implemented on the browser target, so the
+		// same call on *rod.Browser always fails and the check never
+		// worked there.
+		n := countCookiePairs(s.googleCookies)
+		s.log.Infof("[PIPELINE:googleauth] session %s: seeding %d Google session cookies into the meet tab", s.ID, n)
 		if err := s.injectGoogleCookies(p); err != nil {
 			return err
 		}
-		s.log.Infof("[PIPELINE:googleauth] session %s: %d Google cookies seeded and verified in the meet tab", s.ID, len(s.googleCookies))
+		s.log.Infof("[PIPELINE:googleauth] session %s: %d Google cookies seeded and verified in the meet tab", s.ID, n)
 		// The read-back above only proves the cookies sit in Chromium's
 		// store — it cannot prove Google accepts them. Session
 		// s-e034ad8b proved the difference: 14 cookies "seeded and

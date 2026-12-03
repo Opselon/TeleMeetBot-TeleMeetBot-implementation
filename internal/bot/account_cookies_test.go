@@ -122,13 +122,44 @@ func TestLaunchAttachesStoredCookies(t *testing.T) {
 		t.Fatalf("expected one engine request, got %d", len(h.eng.requests))
 	}
 	req := h.eng.requests[0]
-	if len(req.GoogleCookies) != 4 {
-		t.Fatalf("launch must carry the stored jar (%d cookies), got %d", 4, len(req.GoogleCookies))
+	// The launch carries the cookie STRING (session set only, canonical
+	// order): the .google.com SID wins over the .meet.google.com SID,
+	// NID is not a session cookie and is dropped.
+	if req.GoogleCookies != "SID=TEST-SID-VALUE; HSID=TEST-HSID-VALUE" {
+		t.Fatalf("launch must carry the stored jar as a cookie string, got %q", req.GoogleCookies)
 	}
-	for _, c := range req.GoogleCookies {
-		if c.Name == "SID" && c.Domain == ".google.com" && c.Value != "TEST-SID-VALUE" {
-			t.Fatalf("SID value mismatch: %q", c.Value)
-		}
+}
+
+// TestCookieImportViaPastedString pins the 9router import form: a pasted
+// "name=value; name=value" header string stores through the string path.
+func TestCookieImportViaPastedString(t *testing.T) {
+	h := newHarnessWithGoogleAuth(t, []int64{42})
+	h.callback(42, cbAccountCookiesImport)
+	h.message(42, "SID=TEST-SID-VALUE; HSID=TEST-HSID-VALUE; NID=TEST-NID-VALUE")
+	last := h.api.lastSent()
+	if !strings.Contains(last.text, "Google cookies imported") {
+		t.Fatalf("expected import success, got: %s", last.text)
+	}
+	if strings.Contains(last.text, "TEST-SID-VALUE") {
+		t.Fatal("import confirmation leaked a cookie value into the chat")
+	}
+	h.message(42, "/account")
+	last = h.api.lastSent()
+	if !strings.Contains(last.text, "stored ✅") || !strings.Contains(last.text, "3 cookies") {
+		t.Fatalf("expected stored cookie status with count, got: %s", last.text)
+	}
+	// The launch must carry the session set only (NID dropped).
+	h.bot.setFlow(42, &flow{
+		step:  stepNone,
+		meet:  "https://meet.google.com/abc-defg-hij",
+		media: "https://example.com/audio.mp3",
+	})
+	h.bot.launch(42, 42)
+	if len(h.eng.requests) != 1 {
+		t.Fatalf("expected one engine request, got %d", len(h.eng.requests))
+	}
+	if got := h.eng.requests[0].GoogleCookies; got != "SID=TEST-SID-VALUE; HSID=TEST-HSID-VALUE" {
+		t.Fatalf("launch cookies = %q, want the session set only", got)
 	}
 }
 

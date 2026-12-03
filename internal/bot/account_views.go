@@ -120,13 +120,13 @@ func accountHelpText() string {
 <b>Joining Signed In — Live Add-Profile Link (recommended):</b>
 • Tap <b>🔗 Add Google profile (live link)</b> in /account: the bot sends you a one-time link (valid 15 minutes).
 • Open it: you see the server's browser live and sign in to Google yourself, inside that browser — your password/2FA is typed by you there and is never stored or logged.
-• When Google accepts the sign-in, the server saves the session (same profile the Meet tab uses, plus the encrypted cookie jar), closes the browser, and the link dies. The bot confirms in Telegram who you signed in as.
+• When Google accepts the sign-in, the server saves the session cookies (encrypted cookie jar), closes the browser, and the link dies. The bot confirms in Telegram who you signed in as.
 
 <b>Joining Signed In — Google Cookie Import (fallback):</b>
 • The only other way the bot joins Meet signed in is with your real browser session cookies, exported by you from your own logged-in browser.
 • In your browser: sign in to Google, export the cookies for google.com (e.g. with a "Get cookies.txt" / "Export Cookies" extension), then send the cookies.txt file here via <b>🍪 Import Google cookies</b> in /account (or paste its contents).
 • The bot keeps only .google.com / .meet.google.com cookies, checks that the session cookies (SID + HSID/SSID) are present and unexpired, and stores them encrypted (AES-256-GCM, 0600). Cookie values are never shown or logged.
-• The imported cookies are seeded into your own persistent browser profile, so the browser opens signed in as you and stays that way across sessions — the encrypted jar is re-seeded at every launch and stays the source of truth.
+• The imported cookies are injected fresh into each session's own browser, so the next session joins signed in as you — the encrypted jar is re-rendered at every launch and stays the source of truth. Nothing about the sign-in is kept in any on-disk browser profile.
 • If Google rejects the stored cookies, or they expire, the session fails with an honest error asking you to re-export — it never silently joins as a guest. Disconnecting your account also deletes the stored cookies.
 `)
 }
@@ -144,12 +144,12 @@ func cookieImportText() string {
 
 <b>2. Send it here:</b>
 • Attach the <b>cookies.txt</b> file to your next message in this chat, <i>or</i> paste its full contents as text.
-• The bot accepts Netscape cookies.txt and JSON cookie exports.
+• The bot accepts Netscape cookies.txt, JSON cookie exports, and a pasted "name=value; name=value" cookie string.
 
 <b>What happens next:</b>
 • Only .google.com / .meet.google.com cookies are kept; everything else is dropped.
 • The bot checks the session cookies (SID + HSID/SSID) are present and not expired, then stores them encrypted (AES-256-GCM). Values are never shown or logged.
-• The cookies are seeded into your own persistent browser profile: the browser opens as you and stays signed in across sessions. You only re-export when they expire or Google rejects them.
+• The cookies are injected fresh into each session's own browser: every session joins as you, re-rendered from the encrypted jar. You only re-export when they expire or Google rejects them.
 • Next session joins Meet signed in. If the cookies expire or Google rejects them, the session fails honestly and asks you to re-export — never a silent guest join.
 • Send /cancel to stop without importing anything.
 `)

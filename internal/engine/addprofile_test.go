@@ -129,3 +129,33 @@ func TestAddProfileStartRefusesEmptyOwner(t *testing.T) {
 		t.Fatal("StartAddProfile must fail with an empty owner")
 	}
 }
+
+// TestAddProfileStartUsesTempProfile pins the 9router sign-in browser:
+// even with browser.profile_dir configured, the live sign-in browser
+// launches on a throwaway temp profile (no user-data-dir, nothing kept),
+// so CheckSignedIn can only fire on a genuinely fresh sign-in the user
+// performs in that browser — never on stale cookies read back from a
+// shared persistent profile.
+func TestAddProfileStartUsesTempProfile(t *testing.T) {
+	mgr := NewManager(
+		BrowserConfig{PerSession: true, ProfileDir: t.TempDir()},
+		MediaOptions{},
+		MeetOptions{GuestName: "T"},
+		dummyLogger{},
+	)
+	var got launchOptions
+	mgr.launchFn = func(opts launchOptions) (*rod.Browser, func(), error) {
+		got = opts
+		return nil, nil, errors.New("no chromium here")
+	}
+	_, err := mgr.StartAddProfile(context.Background(), "5094837833")
+	if !errors.Is(err, ErrAddProfileNoProfile) {
+		t.Fatalf("err = %v, want it to wrap ErrAddProfileNoProfile", err)
+	}
+	if got.userData != "" {
+		t.Fatalf("add-profile launch userData = %q, want empty (throwaway temp profile)", got.userData)
+	}
+	if got.keepUserData {
+		t.Fatal("add-profile launch must not mark any profile kept")
+	}
+}

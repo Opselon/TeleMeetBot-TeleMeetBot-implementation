@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Opselon/TeleMeetBot/internal/googleauth"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
@@ -85,6 +86,8 @@ func (b *Bot) handleCookieDocument(chatID, userID int64, m *tgbotapi.Message) {
 // finishCookieImport validates + stores one export and reports the honest
 // result. The flow is cleared on success; on failure the step stays open
 // so the user can send a corrected export without tapping the button again.
+// A pasted "name=value; ..." header string takes the string path
+// (SaveCookieString); Netscape/JSON exports keep the existing path.
 func (b *Bot) finishCookieImport(chatID, userID int64, raw []byte) {
 	if b.gauth == nil {
 		b.sendText(chatID, "🔴 Google Account profile management is unavailable on this installation.", mainMenuKB())
@@ -96,7 +99,13 @@ func (b *Bot) finishCookieImport(chatID, userID int64, raw []byte) {
 	text = strings.TrimPrefix(text, "```")
 	text = strings.TrimSuffix(text, "```")
 	raw = []byte(strings.TrimSpace(text))
-	sum, err := b.gauth.SaveCookies(userID, raw)
+	var sum googleauth.CookieSummary
+	var err error
+	if _, perr := googleauth.ParseCookieString(raw); perr == nil {
+		sum, err = b.gauth.SaveCookieString(userID, string(raw))
+	} else {
+		sum, err = b.gauth.SaveCookies(userID, raw)
+	}
 	if err != nil {
 		b.log.Warnf("[PIPELINE:googleauth] user %d: cookie import rejected: %v", userID, err)
 		b.sendText(chatID, "❌ Cookie import failed: "+esc(err.Error())+"\n\nCheck the export (google.com cookies, signed in, not expired) and send the cookies.txt file — or paste its contents — again. Send /cancel to stop.", nil)
@@ -107,7 +116,7 @@ func (b *Bot) finishCookieImport(chatID, userID int64, raw []byte) {
 	if sum.HasExpiry {
 		expiry = sum.EarliestExpiry.Format("2006-01-02 15:04 UTC")
 	}
-	b.sendText(chatID, fmt.Sprintf("✅ <b>Google cookies imported</b> (%d cookies, earliest expiry <code>%s</code>).\n\nThey are stored encrypted and seeded into your own browser profile, so the next session opens signed in as you — and stays signed in across sessions until they expire. If Google rejects them or they expire, the session will fail honestly and ask you to re-export — never a silent guest join.", sum.Count, esc(expiry)), mainMenuKB())
+	b.sendText(chatID, fmt.Sprintf("✅ <b>Google cookies imported</b> (%d cookies, earliest expiry <code>%s</code>).\n\nThey are stored encrypted and injected fresh into each session's own browser, so the next session joins signed in as you. Nothing about the sign-in is kept in any on-disk browser profile — every session re-injects them from the jar. If Google rejects them or they expire, the session will fail honestly and ask you to re-export — never a silent guest join.", sum.Count, esc(expiry)), mainMenuKB())
 	b.log.Infof("[PIPELINE:googleauth] user %d: imported %d Google cookies", userID, sum.Count)
 }
 

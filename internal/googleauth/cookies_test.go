@@ -205,3 +205,170 @@ func TestSaveCookiesRejectsJunk(t *testing.T) {
 		t.Fatal("a rejected import must not leave a stored jar behind")
 	}
 }
+
+// TestParseCookieString pins the 9router header-string form: a plain
+// "name=value; name=value" string, a "Cookie:"/"Bearer" prefix, a bare
+// session token, skipped attributes, JSON delegation — and the deliberate
+// rejection of Netscape files (tabs/newlines belong to the file import).
+func TestParseCookieString(t *testing.T) {
+	// Plain header string.
+	cookies, err := ParseCookieString([]byte("SID=TEST-SID; HSID=TEST-HSID; NID=TEST-NID"))
+	if err != nil {
+		t.Fatalf("parse header string: %v", err)
+	}
+	if len(cookies) != 3 || cookies[0].Name != "SID" || cookies[0].Domain != ".google.com" || !cookies[0].Secure {
+		t.Fatalf("parsed = %+v", cookies)
+	}
+	// "Cookie:" prefix.
+	cookies, err = ParseCookieString([]byte("Cookie: SID=TEST-SID; HSID=TEST-HSID"))
+	if err != nil || len(cookies) != 2 {
+		t.Fatalf("Cookie: prefix must parse, got %+v / %v", cookies, err)
+	}
+	// "Bearer " prefix + bare value = the 9router shorthand.
+	cookies, err = ParseCookieString([]byte("Bearer TEST-BARE-TOKEN"))
+	if err != nil || len(cookies) != 1 || cookies[0].Name != "__Secure-1PSID" || cookies[0].Value != "TEST-BARE-TOKEN" {
+		t.Fatalf("bare Bearer token must become __Secure-1PSID, got %+v / %v", cookies, err)
+	}
+	// Bare value without any prefix.
+	cookies, err = ParseCookieString([]byte("TEST-BARE-TOKEN"))
+	if err != nil || len(cookies) != 1 || cookies[0].Name != "__Secure-1PSID" {
+		t.Fatalf("bare value must become __Secure-1PSID, got %+v / %v", cookies, err)
+	}
+	// Attributes are skipped, never stored as cookies.
+	cookies, err = ParseCookieString([]byte("SID=TEST-SID; Expires=Wed, 01 Jan 2030 00:00:00 GMT; Path=/; Secure; HttpOnly; SameSite=Lax"))
+	if err != nil || len(cookies) != 1 || cookies[0].Name != "SID" {
+		t.Fatalf("attributes must be skipped, got %+v / %v", cookies, err)
+	}
+	// JSON delegates to the existing parser.
+	cookies, err = ParseCookieString([]byte(`[{"name":"SID","value":"TEST-SID","domain":".google.com","path":"/"}]`))
+	if err != nil || len(cookies) != 1 || cookies[0].Name != "SID" {
+		t.Fatalf("JSON must delegate to the JSON parser, got %+v / %v", cookies, err)
+	}
+	// Netscape files and empty input are rejected, not misparsed.
+	for _, bad := range []string{
+		".google.com\tTRUE\t/\tTRUE\t1893456000\tSID\tTEST-SID",
+		"SID=TEST-SID\nHSID=TEST-HSID",
+		"",
+		"   ",
+	} {
+		if _, err := ParseCookieString([]byte(bad)); err == nil {
+			t.Fatalf("input %q must be rejected", bad)
+		}
+	}
+}
+
+// TestSessionCookiesFilter pins the session set: only the login cookies,
+// in canonical order, with the .google.com cookie winning when the same
+// name appears on several Google domains.
+func TestSessionCookiesFilter(t *testing.T) {
+	jar := StoredCookies{
+		{Name: "NID", Value: "TEST-NID", Domain: ".google.com"},
+		{Name: "SID", Value: "TEST-MEET-SID", Domain: ".meet.google.com"},
+		{Name: "HSID", Value: "TEST-HSID", Domain: ".google.com"},
+		{Name: "SID", Value: "TEST-SID", Domain: ".google.com"},
+		{Name: "__Secure-1PSID", Value: "TEST-1PSID", Domain: ".google.com"},
+		{Name: "OTZ", Value: "TEST-OTZ", Domain: ".google.com"},
+	}
+	got := jar.SessionCookies()
+	if len(got) != 3 {
+		t.Fatalf("session set = %d cookies, want 3 (SID, HSID, __Secure-1PSID)", len(got))
+	}
+	if got[0].Name != "SID" || got[0].Value != "TEST-SID" {
+		t.Fatalf("SID must be the .google.com one, got %+v", got[0])
+	}
+	if got[1].Name != "HSID" || got[2].Name != "__Secure-1PSID" {
+		t.Fatalf("canonical order broken: %+v", got)
+	}
+	if str := jar.SessionCookies().CookieString(); str != "SID=TEST-SID; HSID=TEST-HSID; __Secure-1PSID=TEST-1PSID" {
+		t.Fatalf("cookie string = %q", str)
+	}
+	// Non-session cookies render after the session set, alphabetically.
+	// Both SIDs render here: CookieString renders what is stored, and
+	// the de-duplication (google.com wins) lives in SessionCookies().
+	if str := jar.CookieString(); str != "SID=TEST-MEET-SID; SID=TEST-SID; HSID=TEST-HSID; __Secure-1PSID=TEST-1PSID; NID=TEST-NID; OTZ=TEST-OTZ" {
+		t.Fatalf("full cookie string = %q", str)
+	}
+}
+
+// TestCookieStringToParams pins the 9router injection shape: domain
+// .google.com, path /, secure, NO expiry (session cookies by design) —
+// and __Host- cookies host-only (no Domain).
+func TestCookieStringToParams(t *testing.T) {
+	params, err := CookieStringToParams("SID=TEST-SID; HSID=TEST-HSID; __Host-TEST=TEST-HOST")
+	if err != nil {
+		t.Fatalf("params: %v", err)
+	}
+	if len(params) != 3 {
+		t.Fatalf("got %d params, want 3", len(params))
+	}
+	for _, p := range params {
+		if p.Expires != 0 {
+			t.Fatalf("cookie %s must carry no expiry, got %v", p.Name, p.Expires)
+		}
+		if !p.Secure || p.Path != "/" {
+			t.Fatalf("cookie %s must be secure on /, got %+v", p.Name, p)
+		}
+	}
+	if params[0].Domain != ".google.com" {
+		t.Fatalf("SID domain = %q, want .google.com", params[0].Domain)
+	}
+	if params[2].Domain != "" {
+		t.Fatalf("__Host- cookie must be host-only (no domain), got %q", params[2].Domain)
+	}
+}
+
+// TestLoadCookieStringFromJar pins the at-rest compatibility: a jar
+// stored in the old encrypted JSON shape renders as the session string
+// with no user re-add — and a missing jar is ErrNoGoogleCookies.
+func TestLoadCookieStringFromJar(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := New(dir, Config{}, nil)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	if _, err := mgr.SaveCookies(5094837833, testNetscapeExport(t, time.Now().Add(48*time.Hour))); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	s, err := mgr.LoadCookieString(5094837833)
+	if err != nil {
+		t.Fatalf("load string: %v", err)
+	}
+	if s != "SID=TEST-SID-VALUE; HSID=TEST-HSID-VALUE" {
+		t.Fatalf("cookie string = %q, want the session set only", s)
+	}
+	if _, err := mgr.LoadCookieString(99); err == nil || err != ErrNoGoogleCookies {
+		t.Fatalf("missing jar must return ErrNoGoogleCookies, got %v", err)
+	}
+}
+
+// TestSaveCookieStringRoundTrip pins the string store path: save a header
+// string, load it back identical, and the file on disk must not contain
+// a cookie value in plaintext.
+func TestSaveCookieStringRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := New(dir, Config{}, nil)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	sum, err := mgr.SaveCookieString(42, "SID=TEST-SID-VALUE; HSID=TEST-HSID-VALUE; NID=TEST-NID-VALUE")
+	if err != nil {
+		t.Fatalf("save string: %v", err)
+	}
+	if !sum.Stored || sum.Count != 3 {
+		t.Fatalf("summary = %+v, want stored with 3 cookies", sum)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "42", "google_cookies.json"))
+	if err != nil {
+		t.Fatalf("read stored file: %v", err)
+	}
+	if strings.Contains(string(raw), "TEST-SID-VALUE") {
+		t.Fatal("stored file leaks a cookie value in plaintext")
+	}
+	s, err := mgr.LoadCookieString(42)
+	if err != nil {
+		t.Fatalf("load string: %v", err)
+	}
+	if s != "SID=TEST-SID-VALUE; HSID=TEST-HSID-VALUE" {
+		t.Fatalf("round-trip string = %q, want the session set only", s)
+	}
+}

@@ -95,9 +95,6 @@ func TestVerifySeededCookiesInContext(t *testing.T) {
 	if err := s.verifySeededCookiesInContext(signedIn); err != nil {
 		t.Fatalf("a context holding SID+HSID must verify: %v", err)
 	}
-	if !s.profileAlreadySignedIn(signedIn) {
-		t.Fatal("profileAlreadySignedIn must be true for a context holding SID+HSID")
-	}
 
 	guest := &fakeProtoClient{res: fakeCookieResult(t, []*proto.NetworkCookie{
 		{Name: "NID", Value: "TEST-NID", Domain: ".google.com", Expires: live},
@@ -107,18 +104,12 @@ func TestVerifySeededCookiesInContext(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "SID") {
 		t.Fatalf("verification error must name the missing cookie, got %v", err)
 	}
-	if s.profileAlreadySignedIn(guest) {
-		t.Fatal("profileAlreadySignedIn must be false for a context without SID")
-	}
 
 	// A failed read is unknown, not absent: the launch continues on the
 	// successful injection instead of dying on a CDP hiccup.
 	broken := &fakeProtoClient{err: errors.New("CDP read failed")}
 	if err := s.verifySeededCookiesInContext(broken); err != nil {
 		t.Fatalf("a failed cookie read must not fail the launch: %v", err)
-	}
-	if s.profileAlreadySignedIn(broken) {
-		t.Fatal("profileAlreadySignedIn must be false on a failed read")
 	}
 
 	if err := s.verifySeededCookiesInContext(nil); err == nil {
@@ -134,7 +125,7 @@ func TestVerifySeededCookiesInContext(t *testing.T) {
 // clearly fake test values — nothing is a real credential.
 type fakePageClient struct {
 	sessionID      string
-	setCookies     []*proto.NetworkCookieParam // params of the last setCookies call
+	setCookies     []proto.NetworkSetCookie // params of the singular setCookie calls, in order
 	setCalls       int
 	seenSessionIDs []string
 	getCookies     []*proto.NetworkCookie // what getAllCookies reads back
@@ -149,15 +140,18 @@ func (f *fakePageClient) GetSessionID() proto.TargetSessionID {
 func (f *fakePageClient) Call(_ context.Context, sessionID, methodName string, params interface{}) ([]byte, error) {
 	f.seenSessionIDs = append(f.seenSessionIDs, sessionID)
 	switch methodName {
-	case "Network.setCookies":
+	case "Network.setCookie":
 		f.setCalls++
 		if f.failSet != nil {
 			return nil, f.failSet
 		}
-		if m, ok := params.(proto.NetworkSetCookies); ok {
-			f.setCookies = m.Cookies
+		if m, ok := params.(proto.NetworkSetCookie); ok {
+			f.setCookies = append(f.setCookies, m)
 		}
-		return nil, nil
+		// Unlike the plural NetworkSetCookies call (which passes nil
+		// as the result), the singular call unmarshals a
+		// NetworkSetCookieResult — so the fake must answer valid JSON.
+		return []byte(`{"success":true}`), nil
 	case "Network.getAllCookies":
 		if f.failGet != nil {
 			return nil, f.failGet
@@ -172,16 +166,16 @@ func (f *fakePageClient) Call(_ context.Context, sessionID, methodName string, p
 	}
 }
 
-// fourteenCookieJar mirrors the stored jar's shape: 14 Google session
-// cookies on .google.com, all live. Names only matter for the seed count
-// and the read-back (SID plus a corroborator); values are fake.
-func fourteenCookieJar(live proto.TimeSinceEpoch) []*proto.NetworkCookieParam {
+// fourteenCookieString mirrors the stored jar's shape as a cookie string:
+// 14 Google session cookies. Names only matter for the seed count and
+// the read-back (SID plus a corroborator); values are fake.
+func fourteenCookieString() string {
 	names := []string{"SID", "HSID", "SSID", "SAPISID", "APISID", "__Secure-1PSID", "__Secure-3PSID", "NID", "AEC", "SOCS", "__Secure-1PSIDTS", "__Secure-3PSIDTS", "OTZ", "OGPC"}
-	jar := make([]*proto.NetworkCookieParam, 0, len(names))
+	parts := make([]string, 0, len(names))
 	for _, name := range names {
-		jar = append(jar, &proto.NetworkCookieParam{Name: name, Value: "TEST-" + name, Domain: ".google.com", Path: "/", Secure: true, Expires: live})
+		parts = append(parts, name+"=TEST-"+name)
 	}
-	return jar
+	return strings.Join(parts, "; ")
 }
 
 func signedInReadBack(live proto.TimeSinceEpoch) []*proto.NetworkCookie {
@@ -199,7 +193,7 @@ func signedInReadBack(live proto.TimeSinceEpoch) []*proto.NetworkCookie {
 func TestInjectGoogleCookiesRequiresPageTarget(t *testing.T) {
 	now := time.Now()
 	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
-	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieJar(live)}
+	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieString()}
 
 	// A browser-level client is NOT Sessionable — like *rod.Browser. The
 	// guard must refuse it before any CDP call, and the error must blame
@@ -218,12 +212,13 @@ func TestInjectGoogleCookiesRequiresPageTarget(t *testing.T) {
 
 	// A page-level client IS Sessionable: every CDP call carries its
 	// session ID, so Chromium routes the seed to the page target.
+	// One singular setCookie call per cookie in the string.
 	page := &fakePageClient{sessionID: "page-session-1", getCookies: signedInReadBack(live)}
 	if err := s.injectGoogleCookies(page); err != nil {
 		t.Fatalf("injecting on a page target must succeed: %v", err)
 	}
-	if page.setCalls != 1 {
-		t.Fatalf("setCookies calls = %d, want 1", page.setCalls)
+	if page.setCalls != 14 {
+		t.Fatalf("setCookie calls = %d, want 14 (one per cookie in the string)", page.setCalls)
 	}
 	for _, id := range page.seenSessionIDs {
 		if id != "page-session-1" {
@@ -239,11 +234,11 @@ func TestInjectGoogleCookiesRequiresPageTarget(t *testing.T) {
 func TestInjectGoogleCookiesCDPFailureIsHonest(t *testing.T) {
 	now := time.Now()
 	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
-	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieJar(live)}
+	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieString()}
 	page := &fakePageClient{
 		sessionID:  "page-session-1",
 		getCookies: signedInReadBack(live),
-		failSet:    errors.New("code -32601: 'Network.setCookies' wasn't found"),
+		failSet:    errors.New("code -32601: 'Network.setCookie' wasn't found"),
 	}
 	err := s.injectGoogleCookies(page)
 	if err == nil {
@@ -261,30 +256,30 @@ func TestInjectGoogleCookiesCDPFailureIsHonest(t *testing.T) {
 }
 
 // TestInjectGoogleCookiesFourteenCookieSeed is the 14-cookie seed path end
-// to end: all 14 stored cookies are set on the page target in one call,
-// the read-back proves the session (SID plus corroborator), and the call
-// carries the page session ID.
+// to end: all 14 cookies in the string are set on the page target with one
+// singular setCookie call each, the read-back proves the session (SID plus
+// corroborator), and every call carries the page session ID.
 func TestInjectGoogleCookiesFourteenCookieSeed(t *testing.T) {
 	now := time.Now()
 	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
-	jar := fourteenCookieJar(live)
-	if len(jar) != 14 {
-		t.Fatalf("test jar has %d cookies, want 14", len(jar))
-	}
-	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: jar}
+	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieString()}
 	page := &fakePageClient{sessionID: "page-session-1", getCookies: signedInReadBack(live)}
 	if err := s.injectGoogleCookies(page); err != nil {
 		t.Fatalf("14-cookie seed must succeed: %v", err)
 	}
-	if page.setCalls != 1 {
-		t.Fatalf("setCookies calls = %d, want 1", page.setCalls)
+	if page.setCalls != 14 {
+		t.Fatalf("setCookie calls = %d, want 14", page.setCalls)
 	}
 	if len(page.setCookies) != 14 {
 		t.Fatalf("seeded %d cookies, want 14", len(page.setCookies))
 	}
+	wantNames := []string{"SID", "HSID", "SSID", "SAPISID", "APISID", "__Secure-1PSID", "__Secure-3PSID", "NID", "AEC", "SOCS", "__Secure-1PSIDTS", "__Secure-3PSIDTS", "OTZ", "OGPC"}
 	for i, c := range page.setCookies {
-		if c.Name != jar[i].Name || c.Domain != ".google.com" {
-			t.Fatalf("seeded cookie %d = %s on %s, want %s on .google.com", i, c.Name, c.Domain, jar[i].Name)
+		if c.Name != wantNames[i] || c.Domain != ".google.com" {
+			t.Fatalf("seeded cookie %d = %s on %s, want %s on .google.com", i, c.Name, c.Domain, wantNames[i])
+		}
+		if c.Expires != 0 {
+			t.Fatalf("seeded cookie %s must carry no expiry (session cookie), got %v", c.Name, c.Expires)
 		}
 	}
 	for _, id := range page.seenSessionIDs {
@@ -294,24 +289,17 @@ func TestInjectGoogleCookiesFourteenCookieSeed(t *testing.T) {
 	}
 }
 
-// TestInjectGoogleCookiesPersistsSessionCookies is the regression test
-// for the s-e034ad8b sign-in loss: the real jar's session cookies (SID
-// and the corroborators) carry no expiry, so Chromium stored them as
-// session cookies and purged them on a graceful close — the profile
-// held the sign-in at launch and had lost it by the next one. The
-// injection must stamp session-scoped cookies with a bounded
-// persistent expiry (the value is the real session token; the expiry
-// is a client-side storage directive Google never sees), while cookies
-// that already carry an expiry keep their own.
-func TestInjectGoogleCookiesPersistsSessionCookies(t *testing.T) {
+// TestInjectGoogleCookiesSessionCookiesHaveNoExpiry pins the 9router
+// injection shape: the string carries no expiry, so every injected
+// cookie is a session cookie in Chromium — it lives exactly as long as
+// this browser, and the next launch re-injects from the jar. No
+// stamping, no persistence in the profile: the old model stamped a
+// 365-day expiry so the profile would "keep" the sign-in, and that is
+// gone — the profile is a throwaway temp dir now.
+func TestInjectGoogleCookiesSessionCookiesHaveNoExpiry(t *testing.T) {
 	now := time.Now()
 	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
-	jar := []*proto.NetworkCookieParam{
-		{Name: "SID", Value: "TEST-SID", Domain: ".google.com", Path: "/", Secure: true, Expires: 0},
-		{Name: "HSID", Value: "TEST-HSID", Domain: ".google.com", Path: "/", Secure: true, Expires: 0},
-		{Name: "NID", Value: "TEST-NID", Domain: ".google.com", Path: "/", Secure: true, Expires: live},
-	}
-	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: jar}
+	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: "SID=TEST-SID; HSID=TEST-HSID; NID=TEST-NID"}
 	page := &fakePageClient{sessionID: "page-session-1", getCookies: signedInReadBack(live)}
 	if err := s.injectGoogleCookies(page); err != nil {
 		t.Fatalf("seed must succeed: %v", err)
@@ -320,19 +308,11 @@ func TestInjectGoogleCookiesPersistsSessionCookies(t *testing.T) {
 		t.Fatalf("seeded %d cookies, want 3", len(page.setCookies))
 	}
 	for _, c := range page.setCookies {
-		switch c.Name {
-		case "SID", "HSID":
-			if c.Expires == 0 {
-				t.Fatalf("session cookie %s must be stamped with a persistent expiry, got 0", c.Name)
-			}
-			exp := time.Unix(int64(c.Expires), 0)
-			if exp.Before(now.Add(300*24*time.Hour)) || exp.After(now.Add(400*24*time.Hour)) {
-				t.Fatalf("session cookie %s expiry = %s, want ~%d days from now", c.Name, exp, sessionCookiePersistDays)
-			}
-		case "NID":
-			if c.Expires != live {
-				t.Fatalf("persistent cookie NID must keep its own expiry, got %v want %v", c.Expires, live)
-			}
+		if c.Expires != 0 {
+			t.Fatalf("cookie %s must be injected with no expiry (session cookie), got %v", c.Name, c.Expires)
+		}
+		if c.Domain != ".google.com" || c.Path != "/" || !c.Secure {
+			t.Fatalf("cookie %s must be set on .google.com / secure, got %+v", c.Name, c)
 		}
 	}
 }
@@ -413,9 +393,7 @@ func TestClassifyGoogleAccountPage(t *testing.T) {
 // meeting that forces sign-in. Without any stored identity the guest
 // click is the only move there is.
 func TestSigninDialogAction(t *testing.T) {
-	now := time.Now()
-	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
-	withJar := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieJar(live)}
+	withJar := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieString()}
 	if got := withJar.signinDialogAction(); got != "signin-google" {
 		t.Fatalf("with a stored jar, dialog action = %q, want %q", got, "signin-google")
 	}

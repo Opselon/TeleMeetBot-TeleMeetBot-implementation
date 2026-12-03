@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Opselon/TeleMeetBot/internal/googleauth"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -20,44 +21,31 @@ type googleIdentity struct {
 	Email string
 }
 
-// sessionCookiePersistDays bounds the persistent expiry given to a jar
-// cookie that has none. Such a cookie is session-scoped in Chromium: it
-// works while the browser is alive and is purged on a graceful close, so
-// the "persistent profile" never actually held the sign-in — live proof
-// 2026-12-03: SID was present in the profile at launch (21:36:44Z) and
-// gone from the profile's cookie store after that session closed cleanly
-// (21:45Z probe: no SID/HSID/SSID/SAPISID/APISID at all). The value is
-// the real session token — the expiry is only a client-side storage
-// directive Google never sees — so stamping a bounded expiry at
-// injection time is what makes the profile keep the sign-in it was
-// seeded with. The jar itself is untouched: the next launch re-seeds
-// from the jar and re-stamps.
-const sessionCookiePersistDays = 365
-
-// Seeding the persistent profile with the user's own Google sign-in.
+// Seeding a fresh browser context with the user's own Google sign-in.
 //
-// The encrypted jar (google_cookies.json, see internal/googleauth) is the
-// source of truth: it is re-injected from scratch at every launch, so a
-// profile that lost its cookies (a corrupt store, Chromium dropping a
-// session cookie at shutdown) is repaired on the next session instead of
-// silently joining as a guest. The persistent profile is the cache that
-// makes the browser OPEN as the user even before the injection runs:
-// Chromium loads the profile's own cookie store at startup, so a second
-// launch without a re-import is still signed in — and the pre-injection
-// read below is the runtime proof of exactly that.
+// The cookie STRING (see internal/googleauth) is the source of truth:
+// it is re-rendered from the encrypted jar and re-injected from scratch
+// at every launch, into a FRESH browser context — the 9router model.
+// Nothing about the sign-in is expected to survive in Chromium's
+// on-disk cookie store: session-scoped cookies are purged on a graceful
+// close (live proof 2026-12-03: SID was present in the profile at
+// launch 21:36:44Z and gone from the profile's cookie store after that
+// session closed cleanly), and a profile that already "held" a sign-in
+// turned out to be the exact trap that made every re-add a no-op — the
+// sign-in browser read the stale seeded cookies back and exported them
+// as a fresh sign-in. So there is no persistent profile any more: every
+// session gets a throwaway temp profile, and the string is injected
+// fresh per session. A cookie with no expiry is a session cookie in
+// Chromium — it lives exactly as long as this browser — which is the
+// whole point: the next launch re-injects from the jar.
 //
-// The cookies are always set through CDP (Network.setCookies) against a
-// PAGE target in the profile's own browser context — never against the
-// browser target itself, where the Network domain is not implemented
-// (-32601 "'Network.setCookies' wasn't found"). The tab and the browser
-// share one profile cookie store, so a page-target seed is also what
-// persists the sign-in in the profile. Chromium's own cookie store is
-// used, never the Cookies SQLite file written by hand (its encryption and
-// format are Chromium's private business and differ per platform). Chromium persists
-// the required session cookies (SID, HSID, SSID, ...) in that store
-// because they carry long expiries; a purely session-scoped cookie (no
-// expiry) would not survive a restart, which is why the jar re-seed
-// exists at all.
+// The cookies are always set through CDP (Network.setCookie, singular,
+// one call per cookie) against a PAGE target in the fresh context —
+// never against the browser target itself, where the Network domain is
+// not implemented (-32601 "'Network.setCookies' wasn't found"). Chromium's
+// own cookie store is used, never the Cookies SQLite file written by
+// hand (its encryption and format are Chromium's private business and
+// differ per platform).
 //
 // What counts as "signed in" mirrors googleauth's import validation (SID
 // plus one corroborating session cookie, unexpired, on a google.com
@@ -117,84 +105,64 @@ func isGoogleCookieDomainForSeed(domain string) bool {
 	return d == "google.com" || strings.HasSuffix(d, ".google.com")
 }
 
-// injectGoogleCookies sets the stored jar on a PAGE target and reads it
-// back, failing closed on any error. The client MUST be a page (or any
-// other Sessionable target): rod only attaches a session ID to the CDP
-// call when the client implements proto.Sessionable, and the Network
-// domain is not implemented on the browser target — so a call on
-// *rod.Browser always fails with -32601 "'Network.setCookies' wasn't
-// found" even though the stored cookies are perfectly fine. The guard
-// below refuses a non-Sessionable client outright, so that mistake fails
-// honestly here instead of surfacing as a misleading -32601 at Meet's
-// door. A CDP failure of the injection itself likewise never tells the
-// user to re-export: the stored cookies are untouched, the injection is
-// what failed.
+// countCookiePairs counts the "name=value" pairs in a cookie string
+// (for log lines only — the string itself is the credential, and its
+// length in bytes says nothing about how many cookies it holds).
+func countCookiePairs(s string) int {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, ";") + 1
+}
+
+// injectGoogleCookies sets the stored cookie string on a PAGE target,
+// one singular Network.setCookie call per cookie, and reads it back,
+// failing closed on any error. The client MUST be a page (or any other
+// Sessionable target): rod only attaches a session ID to the CDP call
+// when the client implements proto.Sessionable, and the Network domain
+// is not implemented on the browser target — so a call on *rod.Browser
+// always fails with -32601 "'Network.setCookies' wasn't found" even
+// though the stored cookies are perfectly fine. The guard below refuses
+// a non-Sessionable client outright, so that mistake fails honestly
+// here instead of surfacing as a misleading -32601 at Meet's door. A
+// CDP failure of the injection itself likewise never tells the user to
+// re-export: the stored cookies are untouched, the injection is what
+// failed.
 //
-// The Meet tab and the browser share one profile cookie store, so
-// seeding here is also what persists the sign-in in the profile: a later
-// launch opens already signed in (see profileAlreadySignedIn).
+// The string is injected with NO expiry (CookieStringToParams): the
+// cookies are session cookies in Chromium and live exactly as long as
+// this browser — nothing is expected to survive the close, because the
+// next launch re-renders the string from the jar and injects it again.
 func (s *Session) injectGoogleCookies(c proto.Client) error {
 	if _, ok := c.(proto.Sessionable); !ok {
 		return errors.New("refusing to inject Google cookies on a browser target: the Network domain is not implemented there — inject on a page target instead (the stored cookies are unchanged)")
 	}
-	// Session-scoped jar cookies (no expiry) would be purged from the
-	// profile the moment this browser closes cleanly, so the next launch
-	// would open signed out and only the re-seed would save it. Stamp
-	// them with a bounded persistent expiry: the value is the real
-	// session token and the expiry is a client-side storage directive
-	// Google never sees. Persistent jar cookies keep their own expiry.
-	params := make([]*proto.NetworkCookieParam, 0, len(s.googleCookies))
-	sessionScoped := 0
-	persistUntil := proto.TimeSinceEpoch(float64(time.Now().Add(sessionCookiePersistDays * 24 * time.Hour).Unix()))
-	for _, p := range s.googleCookies {
-		if p == nil {
-			continue
+	params, err := googleauth.CookieStringToParams(s.googleCookies)
+	if err != nil {
+		return fmt.Errorf("parse stored Google cookie string: %w (the stored cookies are unchanged)", err)
+	}
+	for _, p := range params {
+		set := proto.NetworkSetCookie{
+			Name: p.Name, Value: p.Value, Domain: p.Domain,
+			Path: p.Path, Secure: p.Secure, HTTPOnly: p.HTTPOnly,
+			SameSite: p.SameSite,
 		}
-		cp := *p
-		if cp.Expires == 0 {
-			cp.Expires = persistUntil
-			sessionScoped++
+		if _, err := set.Call(c); err != nil {
+			// Fail closed: a signed-in join whose cookies cannot even
+			// be injected must not proceed as a guest — the user asked
+			// for signed-in and would otherwise be let in (or refused)
+			// under the wrong identity with no word about it.
+			return fmt.Errorf("inject Google cookies into meet tab: %w (cookie injection failed; the stored cookies are unchanged)", err)
 		}
-		params = append(params, &cp)
 	}
-	if sessionScoped > 0 {
-		s.logger().Infof("[PIPELINE:googleauth] session %s: %d stored Google cookie(s) have no expiry; stamping a %d-day persistent expiry so the profile keeps the sign-in after this browser closes", s.ID, sessionScoped, sessionCookiePersistDays)
-	}
-	if err := (proto.NetworkSetCookies{Cookies: params}).Call(c); err != nil {
-		// Fail closed: a signed-in join whose cookies cannot even be
-		// injected must not proceed as a guest — the user asked for
-		// signed-in and would otherwise be let in (or refused) under
-		// the wrong identity with no word about it.
-		return fmt.Errorf("inject Google cookies into meet tab: %w (cookie injection failed; the stored cookies are unchanged)", err)
-	}
-	// The Meet tab shares the profile's cookie store: read it back so
-	// a signed-in join is proven before the page navigates, not
-	// assumed from a successful set call.
+	// The Meet tab shares the browser context's cookie store: read it
+	// back so a signed-in join is proven before the page navigates, not
+	// assumed from successful set calls.
 	if err := s.verifySeededCookiesInContext(c); err != nil {
 		return fmt.Errorf("verify Google cookies in meet tab: %w", err)
 	}
 	return nil
-}
-
-// profileAlreadySignedIn is the best-effort pre-injection read: does the
-// persistent profile ALREADY hold a signed-in Google session from an
-// earlier launch, before this session injects anything? True is runtime
-// proof the profile itself became the user's profile. Any read failure
-// returns false — the caller logs it and proceeds to inject, so a failed
-// read can never block a launch.
-//
-// Call it on a PAGE target, never on the browser: Network.getAllCookies
-// is not implemented on the browser target (-32601), so the browser-level
-// read always failed and this check silently never worked there.
-func (s *Session) profileAlreadySignedIn(c proto.Client) bool {
-	if c == nil {
-		return false
-	}
-	res, err := proto.NetworkGetAllCookies{}.Call(c)
-	if err != nil || res == nil {
-		return false
-	}
-	return len(seededSessionMissing(res.Cookies, time.Now())) == 0
 }
 
 // verifySeededCookiesInContext reads the cookies back from the page

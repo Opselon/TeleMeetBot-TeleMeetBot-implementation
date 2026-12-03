@@ -642,7 +642,7 @@ func (b *Bot) launch(chatID, userID int64) {
 		return
 	} else if stored {
 		req.GoogleCookies = cookies
-		b.log.Infof("[PIPELINE:googleauth] launching session with %d stored Google cookies for user=%d", len(cookies), userID)
+		b.log.Infof("[PIPELINE:googleauth] launching session with %d stored Google cookies for user=%d", cookieStringCount(cookies), userID)
 	}
 	sess, err := b.eng.Start(context.Background(), req)
 	if err != nil {

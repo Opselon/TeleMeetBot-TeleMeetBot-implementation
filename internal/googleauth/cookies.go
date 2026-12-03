@@ -8,6 +8,13 @@
 //   - ParseCookiesInput accepts the standard Netscape cookies.txt export
 //     (what Chrome/Firefox extensions produce) and a JSON array of cookie
 //     objects, so the user can paste either form.
+//   - ParseCookieString accepts a plain "name=value; name=value" header
+//     string (the 9router form): the canonical RUNTIME form of the jar.
+//     Every session renders it fresh from the stored jar and injects it
+//     into a fresh browser context — the bot never depends on Chromium's
+//     on-disk cookie store, which is what killed every earlier attempt
+//     (session-scoped cookies purged on close, stale state re-exported
+//     as "signed in").
 //   - ValidateGoogleCookies keeps only .google.com / .meet.google.com
 //     cookies and requires the session cookies a Google login actually
 //     rests on (SID plus at least one of HSID/SSID/SAPISID/APISID/
@@ -15,6 +22,13 @@
 //   - Storage encrypts the whole jar with the same AES-256-GCM + 0600
 //     pattern as google_profile.json. Cookie VALUES never appear in logs,
 //     errors or UI — only names, domains and expiry dates.
+//
+// DEVIATION FROM 9ROUTER (deliberate, recorded): 9router stores the
+// cookie string itself as the persisted form. This bot keeps the
+// encrypted JSON jar as the at-rest format and renders the string from
+// it at every load (LoadCookieString), so a jar stored before this
+// rework stays readable with no user re-add. The string — not the jar
+// file, not Chromium's profile store — is the canonical runtime form.
 //
 // A stored jar that is expired when a session starts must fail the launch
 // honestly (ErrGoogleCookiesExpired) — the bot never silently falls back
@@ -29,6 +43,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -227,6 +242,188 @@ func parseJSONExpiry(v interface{}) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// sessionCookieOrder is the canonical order of the session set in the
+// runtime cookie string: the cookies a Google login actually rests on.
+// It is the 9router string's shape — SID first, then the corroborators.
+var sessionCookieOrder = []string{"SID", "HSID", "SSID", "SAPISID", "APISID", "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PSIDTS"}
+
+// cookieStringAttributeNames are Cookie-header attribute names, never
+// cookie names: they are skipped when parsing a header string, with or
+// without a value ("Secure" / "HttpOnly" ride bare).
+var cookieStringAttributeNames = map[string]bool{
+	"expires": true, "max-age": true, "path": true, "domain": true,
+	"secure": true, "httponly": true, "samesite": true,
+	"partitioned": true, "priority": true,
+}
+
+// ParseCookieString parses a plain "name=value; name=value" Cookie header
+// string — the 9router form — into stored cookies. It also accepts a
+// leading "Cookie:" header name, a "Bearer " prefix, and a JSON cookie
+// document (delegated to the existing JSON parser). A bare value with no
+// name is the 9router shorthand for the session token itself:
+// __Secure-1PSID=<value>. Attribute names (Expires, Path, Secure, …)
+// are skipped, never stored as cookies. A Netscape file (tabs/newlines)
+// is rejected here on purpose: it belongs to ParseCookiesInput, and
+// silently re-reading its lines as one giant cookie value would store
+// garbage as __Secure-1PSID.
+func ParseCookieString(data []byte) (StoredCookies, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty cookie string: paste \"name=value; name=value\"")
+	}
+	if len(data) > maxCookieImportBytes {
+		return nil, fmt.Errorf("cookie string is too large (%d bytes, max %d)", len(data), maxCookieImportBytes)
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return parseJSONCookies(trimmed)
+	}
+	if bytes.ContainsAny(trimmed, "\t\r\n") {
+		return nil, errors.New("not a cookie string: expected \"name=value; name=value\" (a cookies.txt export has tabs/newlines — send it as a file instead)")
+	}
+	s := strings.TrimSpace(string(trimmed))
+	if len(s) >= 7 && strings.EqualFold(s[:7], "cookie:") {
+		s = strings.TrimSpace(s[7:])
+	}
+	if len(s) >= 7 && strings.EqualFold(s[:7], "bearer ") {
+		s = strings.TrimSpace(s[7:])
+	}
+	var out []StoredCookie
+	seen := map[string]bool{}
+	for _, part := range strings.Split(s, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if eq := strings.Index(part, "="); eq >= 0 {
+			name := strings.TrimSpace(part[:eq])
+			value := strings.TrimSpace(part[eq+1:])
+			if name == "" || value == "" {
+				continue
+			}
+			if cookieStringAttributeNames[strings.ToLower(name)] {
+				continue
+			}
+			if seen[name] {
+				continue // first occurrence wins
+			}
+			seen[name] = true
+			out = append(out, StoredCookie{Name: name, Value: value, Domain: ".google.com", Path: "/", Secure: true})
+		} else {
+			// A bare token: an attribute flag ("Secure", "HttpOnly") or
+			// the 9router shorthand for the session token itself.
+			if cookieStringAttributeNames[strings.ToLower(part)] {
+				continue
+			}
+			if seen["__Secure-1PSID"] {
+				continue
+			}
+			seen["__Secure-1PSID"] = true
+			out = append(out, StoredCookie{Name: "__Secure-1PSID", Value: part, Domain: ".google.com", Path: "/", Secure: true})
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no cookies found in cookie string: expected \"name=value; name=value\"")
+	}
+	return out, nil
+}
+
+// SessionCookies returns only the session set — the cookies a Google
+// login rests on, in canonical order. When the same name appears on
+// several Google domains (a jar can hold both a .google.com SID and a
+// .meet.google.com SID), the .google.com one wins: the runtime string
+// collapses domains to .google.com, so the meet one must not overwrite
+// the google one. Everything else in the jar (NID, OTZ, …) is kept in
+// storage but is not part of the sign-in string.
+func (cookies StoredCookies) SessionCookies() StoredCookies {
+	order := map[string]int{}
+	for i, name := range sessionCookieOrder {
+		order[name] = i
+	}
+	byName := map[string]StoredCookie{}
+	for _, c := range cookies {
+		if _, ok := order[c.Name]; !ok {
+			continue
+		}
+		cur, exists := byName[c.Name]
+		if !exists || (!isGoogleComDomain(cur.Domain) && isGoogleComDomain(c.Domain)) {
+			byName[c.Name] = c
+		}
+	}
+	out := make(StoredCookies, 0, len(byName))
+	for _, name := range sessionCookieOrder {
+		if c, ok := byName[name]; ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func isGoogleComDomain(d string) bool {
+	return strings.ToLower(strings.TrimSpace(strings.TrimPrefix(d, "."))) == "google.com"
+}
+
+// CookieString renders the cookies as a "name=value; name=value" header
+// string in stable order: the session set in canonical order first,
+// anything else alphabetically after it. Values are never redacted here
+// — this string IS the credential — so callers must treat the result
+// like a password: store encrypted, never log.
+func (cookies StoredCookies) CookieString() string {
+	idx := map[string]int{}
+	for i, name := range sessionCookieOrder {
+		idx[name] = i
+	}
+	sorted := append(StoredCookies(nil), cookies...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		ii, iok := idx[sorted[i].Name]
+		jj, jok := idx[sorted[j].Name]
+		if iok && jok {
+			return ii < jj
+		}
+		if iok {
+			return true
+		}
+		if jok {
+			return false
+		}
+		return sorted[i].Name < sorted[j].Name
+	})
+	var parts []string
+	for _, c := range sorted {
+		if c.Name == "" || c.Value == "" {
+			continue
+		}
+		parts = append(parts, c.Name+"="+c.Value)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// CookieStringToParams converts a cookie string to CDP params for
+// injection into a fresh browser context — the 9router injection shape:
+// domain .google.com, path /, secure, and NO expiry. A cookie with no
+// expiry is a session cookie in Chromium: it lives exactly as long as
+// the browser that was seeded with it, which is the whole point —
+// nothing is expected to survive the close, because the next launch
+// re-renders the string from the jar and injects it again. __Host-
+// cookies are host-only by definition, so they carry no Domain.
+func CookieStringToParams(s string) ([]*proto.NetworkCookieParam, error) {
+	parsed, err := ParseCookieString([]byte(s))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*proto.NetworkCookieParam, 0, len(parsed))
+	for _, c := range parsed {
+		p := &proto.NetworkCookieParam{
+			Name: c.Name, Value: c.Value, Path: "/",
+			Domain: ".google.com", Secure: true,
+		}
+		if strings.HasPrefix(c.Name, "__Host-") {
+			p.Domain = ""
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 // ValidateGoogleCookies keeps only Google/Meet cookies, drops expired ones,
 // and requires the session cookies a Google login rests on. It returns the
 // kept cookies (never the dropped ones) or an error naming only the missing
@@ -387,6 +584,30 @@ func (m *Manager) SaveCookies(userID int64, raw []byte) (CookieSummary, error) {
 	if err != nil {
 		return CookieSummary{}, err
 	}
+	return m.storeCookies(userID, kept)
+}
+
+// SaveCookieString validates a "name=value; name=value" header string and
+// stores it encrypted for userID — the 9router form, accepted by the
+// manual import and by the live add-profile flow. It replaces any
+// previously stored jar.
+func (m *Manager) SaveCookieString(userID int64, s string) (CookieSummary, error) {
+	if userID <= 0 {
+		return CookieSummary{}, errors.New("invalid user id")
+	}
+	parsed, err := ParseCookieString([]byte(s))
+	if err != nil {
+		return CookieSummary{}, err
+	}
+	kept, err := ValidateGoogleCookies(parsed, time.Now())
+	if err != nil {
+		return CookieSummary{}, err
+	}
+	return m.storeCookies(userID, kept)
+}
+
+// storeCookies writes an already-validated jar to the encrypted store.
+func (m *Manager) storeCookies(userID int64, kept StoredCookies) (CookieSummary, error) {
 	plain, err := json.Marshal(kept)
 	if err != nil {
 		return CookieSummary{}, fmt.Errorf("marshal cookies: %w", err)
@@ -459,6 +680,27 @@ func (m *Manager) LoadCookies(userID int64) (StoredCookies, error) {
 		return nil, fmt.Errorf("corrupt cookie payload: %w", err)
 	}
 	return cookies, nil
+}
+
+// LoadCookieString returns the stored jar as a 9router-style cookie
+// string: the session set only, in canonical order. The encrypted JSON
+// jar stays the at-rest format (see the package doc): a jar stored
+// before this rework stays readable with no user re-add, and the string
+// is the canonical runtime form — every launch re-renders it from the
+// jar and injects it into a fresh browser context.
+func (m *Manager) LoadCookieString(userID int64) (string, error) {
+	stored, err := m.LoadCookies(userID)
+	if err != nil {
+		return "", err
+	}
+	if len(stored) == 0 {
+		return "", ErrNoGoogleCookies
+	}
+	kept, err := ValidateGoogleCookies(stored, time.Now())
+	if err != nil {
+		return "", err
+	}
+	return kept.SessionCookies().CookieString(), nil
 }
 
 // LoadCookieParams returns the stored jar as CDP params, validated and

@@ -3,8 +3,8 @@ package bot
 import (
 	"context"
 	"fmt"
+	"strings"
 
-	"github.com/go-rod/rod/lib/proto"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
@@ -46,29 +46,41 @@ func (b *Bot) hasSignedInCookies(userID int64) bool {
 	return b.gauth.CookiesSummary(userID).Stored
 }
 
-// googleCookiesFor loads the stored jar for a launch as CDP params. It
-// returns (nil, false, nil) when nothing is stored — the launch proceeds
-// as a guest — and (nil, true, err) when a jar IS stored but cannot be
-// used (expired, incomplete, unreadable): the launch must then fail
-// honestly instead of silently joining as a guest. The stored check goes
-// through LoadCookies (not the redacted summary) so a corrupt jar file
-// reads as "stored but broken", never as "nothing stored".
-func (b *Bot) googleCookiesFor(userID int64) ([]*proto.NetworkCookieParam, bool, error) {
+// googleCookiesFor loads the stored jar for a launch as a cookie string
+// ("name=value; name=value", the 9router form). It returns ("", false,
+// nil) when nothing is stored — the launch proceeds as a guest — and
+// ("", true, err) when a jar IS stored but cannot be used (expired,
+// incomplete, unreadable): the launch must then fail honestly instead
+// of silently joining as a guest. The stored check goes through
+// LoadCookies (not the redacted summary) so a corrupt jar file reads
+// as "stored but broken", never as "nothing stored".
+func (b *Bot) googleCookiesFor(userID int64) (string, bool, error) {
 	if b.gauth == nil {
-		return nil, false, nil
+		return "", false, nil
 	}
 	stored, err := b.gauth.LoadCookies(userID)
 	if err != nil {
-		return nil, true, err
+		return "", true, err
 	}
 	if len(stored) == 0 {
-		return nil, false, nil
+		return "", false, nil
 	}
-	params, err := b.gauth.LoadCookieParams(userID)
+	s, err := b.gauth.LoadCookieString(userID)
 	if err != nil {
-		return nil, true, err
+		return "", true, err
 	}
-	return params, true, nil
+	return s, true, nil
+}
+
+// cookieStringCount counts the "name=value" pairs in a cookie string,
+// for log lines only (the string's byte length says nothing about how
+// many cookies it holds).
+func cookieStringCount(s string) int {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, ";") + 1
 }
 
 // handleAccountDisconnect revokes and deletes the stored Google OAuth profile for userID.

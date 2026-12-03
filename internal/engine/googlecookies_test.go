@@ -3,82 +3,90 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/go-rod/rod"
-	"github.com/go-rod/rod/lib/proto"
 )
 
-// TestStartRejectsExpiredGoogleCookies pins the fail-closed launch rule:
-// a request carrying stored Google cookies whose SID is expired (or
-// missing) must be refused by Start with ErrGoogleCookiesExpired — the
-// bot must never start the session and silently join as a guest.
-func TestStartRejectsExpiredGoogleCookies(t *testing.T) {
+// TestStartRejectsCookieStringWithoutSID pins the fail-closed launch rule:
+// a request carrying a cookie string without SID must be refused by Start
+// with ErrGoogleCookiesExpired — the bot must never start the session and
+// silently join as a guest. The string carries no expiry (9router form),
+// so "expired" is enforced where the string is rendered from the jar,
+// not here; Start only proves the string can sign in at all.
+func TestStartRejectsCookieStringWithoutSID(t *testing.T) {
 	mgr := NewManager(
 		BrowserConfig{PerSession: true},
 		MediaOptions{},
 		MeetOptions{GuestName: "T"},
 		dummyLogger{},
 	)
-	expired := []*proto.NetworkCookieParam{
-		{Name: "SID", Value: "TEST-SID", Domain: ".google.com", Path: "/", Expires: proto.TimeSinceEpoch(float64(time.Now().Add(-time.Hour).Unix()))},
-		{Name: "HSID", Value: "TEST-HSID", Domain: ".google.com", Path: "/", Expires: proto.TimeSinceEpoch(float64(time.Now().Add(time.Hour).Unix()))},
-	}
+	// No SID at all: same refusal as an expired jar used to get.
 	_, err := mgr.Start(context.Background(), StartRequest{
 		MeetLink:      "https://meet.google.com/abc-defg-hij",
 		MediaLink:     "https://example.com/a.mp4",
-		GoogleCookies: expired,
+		GoogleCookies: "HSID=TEST-HSID; NID=TEST-NID",
 	})
 	if !errors.Is(err, ErrGoogleCookiesExpired) {
-		t.Fatalf("expired SID must fail with ErrGoogleCookiesExpired, got %v", err)
+		t.Fatalf("a cookie string without SID must fail with ErrGoogleCookiesExpired, got %v", err)
 	}
 
-	// No SID at all: same refusal.
+	// Garbage that does not parse as a cookie string at all (a tab means
+	// this is a Netscape file, not a header string): same refusal.
 	_, err = mgr.Start(context.Background(), StartRequest{
-		MeetLink:  "https://meet.google.com/abc-defg-hij",
-		MediaLink: "https://example.com/a.mp4",
-		GoogleCookies: []*proto.NetworkCookieParam{
-			{Name: "HSID", Value: "TEST-HSID", Domain: ".google.com", Path: "/"},
-		},
+		MeetLink:      "https://meet.google.com/abc-defg-hij",
+		MediaLink:     "https://example.com/a.mp4",
+		GoogleCookies: "SID\tTEST-SID",
 	})
 	if !errors.Is(err, ErrGoogleCookiesExpired) {
-		t.Fatalf("missing SID must fail with ErrGoogleCookiesExpired, got %v", err)
+		t.Fatalf("an unparseable cookie string must fail with ErrGoogleCookiesExpired, got %v", err)
 	}
 }
 
-// TestStartRejectsExpiredGoogleCookiesWithPersistentProfile pins that the
-// persistent profile never rescues an expired import: the jar is the source
-// of truth, and an expired jar fails the launch even when the profile
-// directory already exists from an earlier session.
-func TestStartRejectsExpiredGoogleCookiesWithPersistentProfile(t *testing.T) {
+// TestStartWithProfileDirIgnoresPersistentProfile pins that the retired
+// profile_dir can never rescue — or change — a launch any more: a string
+// without SID fails even with a profile dir configured, and a valid
+// string starts on a throwaway temp profile (hasPersistentProfile is
+// always false now).
+func TestStartWithProfileDirIgnoresPersistentProfile(t *testing.T) {
 	mgr := NewManager(
 		BrowserConfig{PerSession: true, ProfileDir: t.TempDir()},
 		MediaOptions{},
 		MeetOptions{GuestName: "T"},
 		dummyLogger{},
 	)
-	expired := []*proto.NetworkCookieParam{
-		{Name: "SID", Value: "TEST-SID", Domain: ".google.com", Path: "/", Expires: proto.TimeSinceEpoch(float64(time.Now().Add(-time.Hour).Unix()))},
-		{Name: "HSID", Value: "TEST-HSID", Domain: ".google.com", Path: "/", Expires: proto.TimeSinceEpoch(float64(time.Now().Add(time.Hour).Unix()))},
-	}
 	_, err := mgr.Start(context.Background(), StartRequest{
 		MeetLink:      "https://meet.google.com/abc-defg-hij",
 		MediaLink:     "https://example.com/a.mp4",
 		Owner:         "5094837833",
-		GoogleCookies: expired,
+		GoogleCookies: "HSID=TEST-HSID",
 	})
 	if !errors.Is(err, ErrGoogleCookiesExpired) {
-		t.Fatalf("expired SID must fail with ErrGoogleCookiesExpired even with a persistent profile, got %v", err)
+		t.Fatalf("a cookie string without SID must fail with ErrGoogleCookiesExpired even with a profile dir configured, got %v", err)
+	}
+
+	mgr.launchFn = func(opts launchOptions) (*rod.Browser, func(), error) {
+		return nil, func() {}, nil
+	}
+	s, err := mgr.Start(context.Background(), StartRequest{
+		MeetLink:      "https://meet.google.com/abc-defg-hij",
+		MediaLink:     "https://example.com/a.mp4",
+		Owner:         "5094837833",
+		GoogleCookies: "SID=TEST-SID; HSID=TEST-HSID",
+	})
+	if err != nil {
+		t.Fatalf("a valid cookie string must start: %v", err)
+	}
+	if s.hasPersistentProfile() {
+		t.Fatal("hasPersistentProfile must be false: persistent profiles are retired")
 	}
 }
 
-// TestStartWithoutCookiesKeepsPersistentProfile pins the second-launch
-// path: a launch with NO re-import still rides the owner's persistent
-// profile, so the sign-in the profile itself holds (seeded by an earlier
-// import) is what signs the browser in. The launch must start, not fail
-// for the missing jar.
-func TestStartWithoutCookiesKeepsPersistentProfile(t *testing.T) {
+// TestStartWithoutCookiesUsesTempProfile pins the no-jar launch path: a
+// launch with no cookie string starts on a throwaway temp profile, not
+// on any persistent directory.
+func TestStartWithoutCookiesUsesTempProfile(t *testing.T) {
 	mgr := NewManager(
 		BrowserConfig{PerSession: true, ProfileDir: t.TempDir()},
 		MediaOptions{},
@@ -94,17 +102,17 @@ func TestStartWithoutCookiesKeepsPersistentProfile(t *testing.T) {
 		Owner:     "5094837833",
 	})
 	if err != nil {
-		t.Fatalf("a launch without a re-import must start on the persistent profile: %v", err)
+		t.Fatalf("a launch without a cookie string must start: %v", err)
 	}
-	if !s.hasPersistentProfile() {
-		t.Fatal("the no-reimport launch must ride the persistent profile")
+	if s.hasPersistentProfile() {
+		t.Fatal("a launch without cookies must not ride a persistent profile")
 	}
 }
 
-// TestStartKeepsValidGoogleCookiesAndDropsExpiredOnes: a jar with a live
-// SID starts, and expired non-required cookies are dropped before the
-// session stores them.
-func TestStartKeepsValidGoogleCookiesAndDropsExpiredOnes(t *testing.T) {
+// TestStartKeepsValidCookieStringCanonicalised: a valid cookie string
+// starts, and the session stores its canonical form — the session set
+// in canonical order, non-session cookies dropped.
+func TestStartKeepsValidCookieStringCanonicalised(t *testing.T) {
 	mgr := NewManager(
 		BrowserConfig{PerSession: true},
 		MediaOptions{},
@@ -117,15 +125,11 @@ func TestStartKeepsValidGoogleCookiesAndDropsExpiredOnes(t *testing.T) {
 	mgr.launchFn = func(opts launchOptions) (*rod.Browser, func(), error) {
 		return nil, func() {}, nil
 	}
-	now := time.Now()
 	s, err := mgr.Start(context.Background(), StartRequest{
-		MeetLink:  "https://meet.google.com/abc-defg-hij",
-		MediaLink: "https://example.com/a.mp4",
-		Owner:     "5094837833",
-		GoogleCookies: []*proto.NetworkCookieParam{
-			{Name: "SID", Value: "TEST-SID", Domain: ".google.com", Path: "/", Expires: proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))},
-			{Name: "NID", Value: "TEST-NID", Domain: ".google.com", Path: "/", Expires: proto.TimeSinceEpoch(float64(now.Add(-time.Hour).Unix()))},
-		},
+		MeetLink:      "https://meet.google.com/abc-defg-hij",
+		MediaLink:     "https://example.com/a.mp4",
+		Owner:         "5094837833",
+		GoogleCookies: "NID=TEST-NID; HSID=TEST-HSID; SID=TEST-SID",
 	})
 	if err != nil {
 		t.Fatalf("valid SID must start: %v", err)
@@ -136,11 +140,14 @@ func TestStartKeepsValidGoogleCookiesAndDropsExpiredOnes(t *testing.T) {
 	if s.owner != "5094837833" {
 		t.Fatalf("session owner = %q, want the Telegram user id", s.owner)
 	}
-	if len(s.googleCookies) != 1 || s.googleCookies[0].Name != "SID" {
-		t.Fatalf("session cookies = %+v, want only the unexpired SID", s.googleCookies)
+	if s.googleCookies != "SID=TEST-SID; HSID=TEST-HSID" {
+		t.Fatalf("session cookies = %q, want the canonical session set", s.googleCookies)
 	}
 	if s.hasPersistentProfile() {
 		// No ProfileDir configured in this manager: the temp profile applies.
 		t.Fatal("hasPersistentProfile must be false without a configured profile_dir")
+	}
+	if !strings.Contains(s.googleCookies, "SID=TEST-SID") {
+		t.Fatalf("session cookies must carry SID, got %q", s.googleCookies)
 	}
 }

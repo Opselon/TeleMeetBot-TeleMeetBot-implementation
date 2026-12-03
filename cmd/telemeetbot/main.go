@@ -461,7 +461,9 @@ func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 	if gauth != nil {
 		if base := addProfileBaseURL(cfg); base != "" {
 			if svc, serr := web.NewAddProfileService(web.NewEngineAddProfileBackend(eng), base, log, func(userID int64, name, email string, cookies []byte) {
-				sum, err := gauth.SaveCookies(userID, cookies)
+				// cookies is the live session as a cookie string
+				// ("name=value; ..."), stored via the string path.
+				sum, err := gauth.SaveCookieString(userID, string(cookies))
 				if err != nil {
 					log.Warnf("[PIPELINE:addprofile] user %d: store live profile failed: %v", userID, err)
 					if b != nil {
