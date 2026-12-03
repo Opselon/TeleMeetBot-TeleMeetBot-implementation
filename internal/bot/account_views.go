@@ -10,6 +10,13 @@ import (
 )
 
 // accountText formats the Google Account status card.
+//
+// The card is honest about the two separate things it reports, because
+// conflating them was the old bug: OAuth (the "Connected" line) only proves
+// a Google identity and sets the Meet display name — it does NOT sign the
+// bot into Meet. Only the imported cookie jar (the "Google cookies" line)
+// does that. A user with OAuth connected and no cookies still joins as a
+// guest, and the card must say so.
 func accountText(sum googleauth.AccountSummary) string {
 	var sb strings.Builder
 	sb.WriteString("🔐 <b>Google Account Profile</b>\n\n")
@@ -24,45 +31,65 @@ func accountText(sum googleauth.AccountSummary) string {
 		if !sum.ConnectedAt.IsZero() {
 			sb.WriteString(fmt.Sprintf("• <b>Connected:</b> <code>%s</code>\n", sum.ConnectedAt.Format("2006-01-02 15:04:05 UTC")))
 		}
-		sb.WriteString("\n<i>Your verified Google identity will be presented to meeting organizers when joining Google Meet sessions.</i>")
+		sb.WriteString("\n<i>OAuth only sets the display name the bot joins with. It does not sign the bot into Meet — for a signed-in join, import your Google cookies below.</i>")
 	} else {
 		sb.WriteString("Status: <b>Guest Mode (Not connected)</b> 🚪\n\n")
 		sb.WriteString("Connect your Google Account securely using official Google Sign-In (OAuth 2.0 + OpenID Connect).\n\n")
 		sb.WriteString("• <b>Zero passwords or manual cookies:</b> Official Google consent screen\n")
 		sb.WriteString("• <b>PKCE & State Validation:</b> Protected against CSRF and code injection\n")
-		sb.WriteString("• <b>AES-256-GCM:</b> Tokens encrypted at rest with multi-tenant isolation\n")
-		sb.WriteString("• <b>Identity Verification:</b> Bot joins meetings with your verified Google name & email\n\n")
-		sb.WriteString("Tap <b>Continue with Google</b> below to sign in.")
+		sb.WriteString("• <b>AES-256-GCM:</b> Tokens encrypted at rest with multi-tenant isolation\n\n")
+		sb.WriteString("<i>Connecting only sets the display name the bot joins with. It does not sign the bot into Meet — for a signed-in join, import your Google cookies below.</i>\n")
+	}
+	sb.WriteString("\n🍪 <b>Google cookies:</b> ")
+	if sum.CookiesStored {
+		if sum.CookieEarliestExpiry.IsZero() {
+			sb.WriteString(fmt.Sprintf("stored ✅ (%d cookies, session-only — no expiry recorded)", sum.CookieCount))
+		} else {
+			sb.WriteString(fmt.Sprintf("stored ✅ (%d cookies, earliest expiry <code>%s</code>)", sum.CookieCount, sum.CookieEarliestExpiry.Format("2006-01-02 15:04 UTC")))
+		}
+		sb.WriteString("\n<i>The bot joins Meet signed in with these cookies. If Google rejects them, the session fails honestly and asks you to re-export — it never silently falls back to guest.</i>")
+	} else {
+		sb.WriteString("not stored — the bot joins as a guest 🚪\n")
+		sb.WriteString("<i>Import your Google session cookies (button below) to join signed in.</i>")
 	}
 	return sb.String()
 }
 
 // accountKB builds the keyboard for the Google Account card.
 func accountKB(sum googleauth.AccountSummary, authURL string) *tgbotapi.InlineKeyboardMarkup {
-	var rows [][]tgbotapi.InlineKeyboardButton
+	var kbRows [][]tgbotapi.InlineKeyboardButton
 	if sum.Connected {
 		var actionRow []tgbotapi.InlineKeyboardButton
 		if authURL != "" {
 			actionRow = append(actionRow, tgbotapi.NewInlineKeyboardButtonURL("🔄 Reconnect Google", authURL))
 		}
 		actionRow = append(actionRow, tgbotapi.NewInlineKeyboardButtonData("🗑 Disconnect Account", cbAccountRemove))
-		rows = append(rows, actionRow)
+		kbRows = append(kbRows, actionRow)
 	} else {
 		if authURL != "" {
-			rows = append(rows, []tgbotapi.InlineKeyboardButton{
+			kbRows = append(kbRows, []tgbotapi.InlineKeyboardButton{
 				tgbotapi.NewInlineKeyboardButtonURL("🌐 Continue with Google", authURL),
 			})
 		} else {
-			rows = append(rows, []tgbotapi.InlineKeyboardButton{
+			kbRows = append(kbRows, []tgbotapi.InlineKeyboardButton{
 				tgbotapi.NewInlineKeyboardButtonData("🌐 Sign In with Google", cbAccountConnect),
 			})
 		}
 	}
-	rows = append(rows, []tgbotapi.InlineKeyboardButton{
+	// Cookie import is independent of OAuth: it is the only path to a
+	// signed-in Meet join, and it works with no OAuth profile at all.
+	cookieRow := []tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("🍪 Import Google cookies", cbAccountCookiesImport),
+	}
+	if sum.CookiesStored {
+		cookieRow = append(cookieRow, tgbotapi.NewInlineKeyboardButtonData("🗑 Delete cookies", cbAccountCookiesDelete))
+	}
+	kbRows = append(kbRows, cookieRow)
+	kbRows = append(kbRows, []tgbotapi.InlineKeyboardButton{
 		tgbotapi.NewInlineKeyboardButtonData("ℹ️ Meet & OAuth Info", cbAccountHelp),
 		tgbotapi.NewInlineKeyboardButtonData("⬅️ Back to Menu", cbHome),
 	})
-	return &tgbotapi.InlineKeyboardMarkup{InlineKeyboard: rows}
+	return &tgbotapi.InlineKeyboardMarkup{InlineKeyboard: kbRows}
 }
 
 // accountHelpText explains the OAuth 2.0 architecture and Google Meet integration policies.
@@ -79,7 +106,36 @@ func accountHelpText() string {
 <b>Google Meet & Browser Authentication Boundary:</b>
 • Google's security policy strictly isolates browser session cookies (meet.google.com) from OAuth 2.0 API tokens to protect against session hijacking.
 • Third-party OAuth tokens cannot generate first-party Google Account browser cookies.
-• TeleMeetBot presents your verified Google Identity (name & email) when requesting entry, ensuring meeting organizers can recognize and admit you with full trust.
+• Connecting your Google account only sets the display name the bot joins with (e.g. "Name (email)"). The bot still joins as a guest.
 • You can revoke access or disconnect your account at any time with <b>Disconnect Account</b>.
+
+<b>Joining Signed In — Google Cookie Import:</b>
+• The only way the bot joins Meet signed in is with your real browser session cookies, exported by you from your own logged-in browser.
+• In your browser: sign in to Google, export the cookies for google.com (e.g. with a "Get cookies.txt" / "Export Cookies" extension), then send the cookies.txt file here via <b>🍪 Import Google cookies</b> in /account (or paste its contents).
+• The bot keeps only .google.com / .meet.google.com cookies, checks that the session cookies (SID + HSID/SSID) are present and unexpired, and stores them encrypted (AES-256-GCM, 0600). Cookie values are never shown or logged.
+• If Google rejects the stored cookies, or they expire, the session fails with an honest error asking you to re-export — it never silently joins as a guest. Disconnecting your account also deletes the stored cookies.
+`)
+}
+
+// cookieImportText is the prompt shown when the cookie import flow starts.
+// It is the exact export + import procedure the user follows.
+func cookieImportText() string {
+	return strings.TrimSpace(`
+🍪 <b>Import Google cookies — join Meet signed in</b>
+
+<b>1. In your own browser</b> (Chrome / Firefox, on your computer or phone):
+• Sign in to your Google account at google.com.
+• Install / open a cookies export extension (e.g. "Get cookies.txt LOCALLY" for Chrome, "Export Cookies" for Firefox).
+• Export the cookies for <b>google.com</b> — the file is called <b>cookies.txt</b> (Netscape format).
+
+<b>2. Send it here:</b>
+• Attach the <b>cookies.txt</b> file to your next message in this chat, <i>or</i> paste its full contents as text.
+• The bot accepts Netscape cookies.txt and JSON cookie exports.
+
+<b>What happens next:</b>
+• Only .google.com / .meet.google.com cookies are kept; everything else is dropped.
+• The bot checks the session cookies (SID + HSID/SSID) are present and not expired, then stores them encrypted (AES-256-GCM). Values are never shown or logged.
+• Next session joins Meet signed in. If the cookies expire or Google rejects them, the session fails honestly and asks you to re-export — never a silent guest join.
+• Send /cancel to stop without importing anything.
 `)
 }

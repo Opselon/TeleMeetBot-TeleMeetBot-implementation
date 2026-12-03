@@ -963,6 +963,15 @@ func (b *Bot) launchPlaylist(chatID, userID, playlistID int64, meetURL string) {
 		req.GuestName = guestName
 		b.log.Infof("[PIPELINE:workflow] playlist guest name from %s for user=%d", source, userID)
 	}
+	// Signed-in join, same rule as the wizard launch: a stored-but-unusable
+	// jar refuses the launch instead of silently joining as a guest.
+	if cookies, stored, err := b.googleCookiesFor(userID); err != nil {
+		b.log.Warnf("[PIPELINE:googleauth] playlist launch refused for user=%d: stored Google cookies unusable: %v", userID, err)
+		b.sendText(chatID, "❌ "+esc(err.Error()), mainMenuKB())
+		return
+	} else if stored {
+		req.GoogleCookies = cookies
+	}
 	sess, err := b.eng.Start(context.Background(), req)
 	if err != nil {
 		b.sendText(chatID, "❌ "+esc(err.Error()), mainMenuKB())

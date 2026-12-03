@@ -212,7 +212,7 @@ func (b *Bot) workflowScreenText(userID int64, f *flow) string {
 		u := b.userSettings(userID)
 		userLang := u.AudioLang
 		guestName, _ := b.effectiveGuestName(userID)
-		return confirmText(f.meet, f.media, engineKindOf(f.mediaKind), userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID))
+		return confirmText(f.meet, f.media, engineKindOf(f.mediaKind), userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID), b.hasSignedInCookies(userID))
 	}
 	return flowText(f.step, f.meet)
 }
@@ -221,7 +221,7 @@ func (b *Bot) workflowScreenText(userID int64, f *flow) string {
 func (b *Bot) workflowScreenKB(userID int64, f *flow) *tgbotapi.InlineKeyboardMarkup {
 	if f.step == stepNone {
 		u := b.userSettings(userID)
-		return confirmKB(u.AudioLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID))
+		return confirmKB(u.AudioLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID), b.hasSignedInCookies(userID))
 	}
 	return cancelKB()
 }
