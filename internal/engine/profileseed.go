@@ -52,13 +52,30 @@ type googleIdentity struct {
 // domain). Keep the two lists in sync: googleauth.requiredGoogleCookieNames.
 var googleSessionCorroborators = []string{"HSID", "SSID", "SAPISID", "APISID", "__Secure-1PSID", "__Secure-3PSID"}
 
+// cookieExpired reports whether a CDP cookie is expired. Chrome reports
+// a session cookie (no expiry attribute) as Expires == -1, NOT 0 —
+// "no expiry" is Expires <= 0, and only a positive expiry in the past
+// is expired. The old `Expires != 0` check read every session cookie as
+// expired (1969-12-31): the e3e176a rework injects session cookies (no
+// expiry, the 9router shape), so the read-back after a successful
+// injection called the whole session missing — live session s-de07fa25,
+// 2026-12-03 22:39Z — even though the cookies sat in Chromium's store.
+// The 5a0fd96 build never hit this because it stamped a 365-day expiry
+// on session cookies at injection, so the read-back always saw a
+// positive future expiry.
+func cookieExpired(c *proto.NetworkCookie, now time.Time) bool {
+	if c == nil || c.Expires <= 0 {
+		return false
+	}
+	return !time.Unix(int64(c.Expires), 0).After(now)
+}
+
 // seededSessionMissing inspects the cookies already present in a browser
 // context and reports which required session cookies are missing or
 // expired. An empty return means the context holds a signed-in Google
 // session. Names only — values are never inspected beyond presence, and
-// never logged. A cookie with no expiry (a session cookie) counts as
-// present: a persisted SID always carries an expiry, so the zero case
-// only covers a cookie that was just set and not yet flushed.
+// never logged. A cookie with no expiry (a session cookie, which Chrome
+// reports as Expires == -1) counts as present.
 func seededSessionMissing(cookies []*proto.NetworkCookie, now time.Time) []string {
 	var missing []string
 	if !hasLiveCookie(cookies, "SID", now) {
@@ -88,7 +105,7 @@ func hasLiveCookie(cookies []*proto.NetworkCookie, name string, now time.Time) b
 		if !isGoogleCookieDomainForSeed(c.Domain) {
 			continue
 		}
-		if c.Expires != 0 && !time.Unix(int64(c.Expires), 0).After(now) {
+		if cookieExpired(c, now) {
 			continue
 		}
 		return true

@@ -271,7 +271,7 @@ func addProfileCookiesSignedIn(cookies []*proto.NetworkCookie, now time.Time) bo
 		if c == nil || strings.TrimSpace(c.Name) == "" {
 			continue
 		}
-		if c.Expires != 0 && !time.Unix(int64(c.Expires), 0).After(now) {
+		if cookieExpired(c, now) {
 			continue
 		}
 		domain := strings.ToLower(strings.TrimPrefix(c.Domain, "."))
@@ -356,7 +356,11 @@ func (s *AddProfileSession) ExportCookies() ([]byte, error) {
 			Domain: "." + domain, Path: firstNonEmptyPath(c.Path),
 			Secure: c.Secure, HTTPOnly: c.HTTPOnly,
 		}
-		if c.Expires != 0 {
+		// Chrome reports a session cookie as Expires == -1: only a
+		// positive expiry is a real expiry. Storing -1 as 1969-12-31
+		// would make ValidateGoogleCookies drop the cookie as expired
+		// on the next load, so a session cookie keeps a zero ExpiresAt.
+		if c.Expires > 0 {
 			sc.ExpiresAt = time.Unix(int64(c.Expires), 0).UTC()
 		}
 		stored = append(stored, sc)

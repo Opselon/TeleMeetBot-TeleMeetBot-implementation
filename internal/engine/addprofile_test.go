@@ -41,6 +41,10 @@ func TestAddProfileCookiesSignedIn(t *testing.T) {
 			addProfileCookie("SID", ".google.com", 0),
 			addProfileCookie("SSID", ".google.com", 0),
 		}, true},
+		{"session cookies reported as -1 by Chrome count", []*proto.NetworkCookie{
+			addProfileCookie("SID", ".google.com", -1),
+			addProfileCookie("SSID", ".google.com", -1),
+		}, true},
 		{"non-google domain ignored", []*proto.NetworkCookie{
 			addProfileCookie("SID", ".evil.example", future),
 			addProfileCookie("HSID", ".google.com", future),
