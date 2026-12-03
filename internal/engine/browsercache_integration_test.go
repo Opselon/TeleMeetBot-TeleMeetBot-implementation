@@ -51,7 +51,7 @@ func TestIntegrationWarmHandOffBeatsColdLaunch(t *testing.T) {
 
 	// Cold launch timing (profile + full process start).
 	start = time.Now()
-	_, release2, err := mgr.acquireBrowser()
+	_, release2, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("cold acquireBrowser: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestIntegrationPersistentCacheRepeats(t *testing.T) {
 	)
 
 	// First launch: acquires a pool dir, writes cache data.
-	b1, release1, err := mgr.acquireBrowser()
+	b1, release1, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("first launch: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestIntegrationPersistentCacheRepeats(t *testing.T) {
 	}
 
 	// Second launch must recycle (reuse) the same dir — a warm cache.
-	_, release2, err := mgr.acquireBrowser()
+	_, release2, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("second launch: %v", err)
 	}
@@ -156,12 +156,12 @@ func TestIntegrationConcurrentSessionsDistinctCacheDirs(t *testing.T) {
 		testLogger{t},
 	)
 
-	b1, r1, err := mgr.acquireBrowser()
+	b1, r1, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	defer r1()
-	b2, r2, err := mgr.acquireBrowser()
+	b2, r2, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("second: %v", err)
 	}

@@ -189,6 +189,10 @@ type Session struct {
 
 	// googleCookies holds authenticated Google account cookies injected for this session.
 	googleCookies []*proto.NetworkCookieParam
+	// owner is the sanitised owner key (Telegram user id) for the persistent
+	// Chromium profile. It rides on the session — never on a manager-wide
+	// field — so two users' concurrent launches cannot swap profiles.
+	owner string
 	// guestNameOverride optionally replaces the default Meet guest name.
 	guestNameOverride string
 
@@ -751,7 +755,10 @@ func (s *Session) run() {
 
 	// Prefer a pre-warmed browser (WarmUp enabled): same isolation guarantees
 	// (fresh profile dir), skips the cold process start. On any warm-path
-	// failure fall back to a cold launch.
+	// failure fall back to a cold launch. A session with a persistent profile
+	// never takes the warm browser: the warm process was launched on a
+	// throwaway temp profile, and handing it out would silently drop the
+	// user's sign-in history for that session.
 	if s.acquireRun != nil {
 		// Test seam: the fake stands in for browser acquisition, so run()'s
 		// state machine, error handling and panic recovery can be exercised
@@ -764,22 +771,31 @@ func (s *Session) run() {
 			return
 		}
 		defer release()
-	} else if b, release, ok := s.mgr.acquireWarmBrowser(); ok {
-		s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: using warm Chromium (cache warm)", s.ID)
-		defer release()
-		s.mu.Lock()
-		s.browser = b
-		s.mu.Unlock()
 	} else {
-		b, release, err := s.mgr.acquireBrowser()
-		if err != nil {
-			s.setError(fmt.Errorf("start chromium: %w", err))
-			return
+		// Warm browser first — unless this session has a persistent
+		// profile (see the comment above the acquireRun seam).
+		warmed := false
+		if !s.hasPersistentProfile() {
+			if b, release, ok := s.mgr.acquireWarmBrowser(); ok {
+				s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: using warm Chromium (cache warm)", s.ID)
+				defer release()
+				s.mu.Lock()
+				s.browser = b
+				s.mu.Unlock()
+				warmed = true
+			}
 		}
-		defer release()
-		s.mu.Lock()
-		s.browser = b
-		s.mu.Unlock()
+		if !warmed {
+			b, release, err := s.mgr.acquireBrowser(s.owner)
+			if err != nil {
+				s.setError(fmt.Errorf("start chromium: %w", err))
+				return
+			}
+			defer release()
+			s.mu.Lock()
+			s.browser = b
+			s.mu.Unlock()
+		}
 	}
 
 	s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: Chromium ready", s.ID)
@@ -789,10 +805,14 @@ func (s *Session) run() {
 	if len(s.googleCookies) > 0 && br != nil {
 		s.log.Infof("[PIPELINE:googleauth] session %s: injecting %d Google session cookies into browser context", s.ID, len(s.googleCookies))
 		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(br); err != nil {
-			s.log.Warnf("[PIPELINE:googleauth] session %s: inject cookies into browser: %v", s.ID, err)
-		} else {
-			s.log.Infof("[PIPELINE:googleauth] session %s: successfully injected %d Google cookies", s.ID, len(s.googleCookies))
+			// Fail closed: a signed-in join whose cookies cannot even be
+			// injected must not proceed as a guest — the user asked for
+			// signed-in and would otherwise be let in (or refused) under
+			// the wrong identity with no word about it.
+			s.setError(fmt.Errorf("inject Google cookies into browser: %w (re-export your cookies via /account)", err))
+			return
 		}
+		s.log.Infof("[PIPELINE:googleauth] session %s: successfully injected %d Google cookies", s.ID, len(s.googleCookies))
 	}
 
 	// Skippable ads: the monitor watches the media tab from the moment it
@@ -1874,6 +1894,15 @@ func (s *Session) injectYouTubeCookies(p *rod.Page) error {
 	return nil
 }
 
+// hasPersistentProfile reports whether this session launches Chromium on
+// the owner's persistent user-data-dir instead of a throwaway temp profile
+// (and therefore must never take a pre-warmed browser).
+func (s *Session) hasPersistentProfile() bool {
+	return s.mgr != nil && strings.TrimSpace(s.owner) != "" &&
+		strings.TrimSpace(s.mgr.browserCfg.ProfileDir) != "" &&
+		s.mgr.browserCfg.PerSession
+}
+
 // openMeet loads the Meet page.
 func (s *Session) openMeet() error {
 	p, err := newPage(s.browser, s.mgr.browserCfg)
@@ -1893,7 +1922,10 @@ func (s *Session) openMeet() error {
 	}
 	if len(s.googleCookies) > 0 {
 		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(p); err != nil {
-			s.log.Warnf("[PIPELINE:googleauth] session %s: inject cookies into meet tab: %v", s.ID, err)
+			// Fail closed, same as the browser-context injection above:
+			// a signed-in join that cannot carry its cookies must fail
+			// honestly instead of joining as a guest.
+			return fmt.Errorf("inject Google cookies into meet tab: %w (re-export your cookies via /account)", err)
 		}
 	}
 	if err := p.Timeout(60 * time.Second).Navigate(s.MeetURL); err != nil {

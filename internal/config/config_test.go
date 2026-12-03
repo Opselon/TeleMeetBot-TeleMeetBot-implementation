@@ -143,6 +143,35 @@ func TestLoadKeepsDefaultsForOmittedKeys(t *testing.T) {
 	}
 }
 
+func TestLoadDefaultsPersistentProfileDir(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "min.yml")
+	body := "telegram:\n  token: \"1:abc\"\n  admins: [42]\npaths:\n  data_dir: " + filepath.Join(dir, "data") + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if want := filepath.Join(dir, "data", "browser-profiles"); c.Browser.ProfileDir != want {
+		t.Fatalf("ProfileDir = %q, want the default %q", c.Browser.ProfileDir, want)
+	}
+	// "-" is the explicit opt-out: the historical throwaway profile.
+	path2 := filepath.Join(dir, "off.yml")
+	body2 := body + "browser:\n  profile_dir: \"-\"\n"
+	if err := os.WriteFile(path2, []byte(body2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(path2)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c2.Browser.ProfileDir != "" {
+		t.Fatalf("ProfileDir = %q, want empty (disabled)", c2.Browser.ProfileDir)
+	}
+}
+
 func TestClaimAdmin(t *testing.T) {
 	c := Default()
 	c.Telegram.Token = "1:abc"

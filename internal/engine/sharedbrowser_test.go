@@ -40,11 +40,11 @@ func TestSharedBrowserRefcountIsOnTheStruct(t *testing.T) {
 	}
 
 	// Two sessions on the one shared browser.
-	_, rel1, err := mgr.acquireBrowser()
+	_, rel1, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("acquire 1: %v", err)
 	}
-	_, rel2, err := mgr.acquireBrowser()
+	_, rel2, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("acquire 2: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestSharedBrowserRefcountIsOnTheStruct(t *testing.T) {
 
 	// A later acquire starts a fresh browser (the slot was cleared), so the
 	// cycle repeats rather than wedging on a stale counter.
-	_, rel3, err := mgr.acquireBrowser()
+	_, rel3, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("acquire 3: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestSharedBrowserReleaseIsIdempotent(t *testing.T) {
 		}, nil
 	}
 
-	_, rel, err := mgr.acquireBrowser()
+	_, rel, err := mgr.acquireBrowser("")
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}

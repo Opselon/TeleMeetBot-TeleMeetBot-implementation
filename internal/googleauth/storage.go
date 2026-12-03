@@ -90,6 +90,9 @@ func (m *Manager) DeleteProfile(userID int64) error {
 	dir := filepath.Dir(path)
 	_ = os.Remove(path)
 	_ = os.Remove(filepath.Join(dir, "cookies.json"))
+	// Disconnecting also drops the imported Google session cookies: a
+	// signed-in join must not survive the account being removed.
+	_ = os.Remove(m.cookiesPath(userID))
 	_ = os.Remove(dir)
 
 	if m.log != nil {
@@ -105,6 +108,14 @@ func (m *Manager) Summary(userID int64) AccountSummary {
 		UserID:       userID,
 		OAuthEnabled: m.cfg.ClientID != "",
 	}
+
+	// Cookie status is independent of OAuth: OAuth alone never signs the
+	// Meet tab in, only an imported cookie jar does — and a user can have
+	// cookies stored with no OAuth profile at all.
+	cs := m.CookiesSummary(userID)
+	sum.CookiesStored = cs.Stored
+	sum.CookieCount = cs.Count
+	sum.CookieEarliestExpiry = cs.EarliestExpiry
 
 	prof, err := m.GetProfile(userID)
 	if err != nil || prof == nil || prof.GoogleSub == "" {

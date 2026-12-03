@@ -200,8 +200,9 @@ type BrowserConfig struct {
 	// sign-in survive across sessions: Google's CDN and Meet see a browser
 	// with history instead of a brand-new one, and a signed-in profile can
 	// be reused without re-authenticating. One directory per user, never
-	// shared. Empty (default) keeps the historical throwaway per-session
-	// profile. Recommended: <data_dir>/browser-profiles.
+	// shared. Empty (default) resolves to <data_dir>/browser-profiles in
+	// normalize; "-" disables persistent profiles entirely (the historical
+	// throwaway per-session profile).
 	ProfileDir string `yaml:"profile_dir"`
 }
 
@@ -495,6 +496,17 @@ func (c *Config) normalize() {
 	}
 	if strings.TrimSpace(c.Meet.PresentMode) == "" {
 		c.Meet.PresentMode = "tab"
+	}
+	// Persistent Chromium profiles are on by default: a sign-in must
+	// survive across sessions, and the per-user directory under the data
+	// dir is the documented home for it. "-" is the explicit opt-out.
+	switch strings.TrimSpace(c.Browser.ProfileDir) {
+	case "":
+		if strings.TrimSpace(c.Paths.DataDir) != "" {
+			c.Browser.ProfileDir = filepath.Join(c.Paths.DataDir, "browser-profiles")
+		}
+	case "-":
+		c.Browser.ProfileDir = ""
 	}
 	if strings.TrimSpace(c.Meet.CaptureSource) == "" {
 		if c.Meet.PresentMode == "screen" {

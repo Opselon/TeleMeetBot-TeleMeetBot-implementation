@@ -47,7 +47,7 @@ func TestBrowserLaunchAvoidsEgressTheDownloadProvedBlocked(t *testing.T) {
 	}
 	mgr.mediaMgr.MarkEgressBlocked("http://172.17.0.1:3339")
 
-	if _, rel, err := mgr.acquireBrowser(); err != nil {
+	if _, rel, err := mgr.acquireBrowser(""); err != nil {
 		t.Fatalf("acquire: %v", err)
 	} else {
 		rel()
@@ -92,7 +92,7 @@ func TestBrowserLaunchKeepsConfiguredEgressWhenAllAreBlocked(t *testing.T) {
 	mgr.mediaMgr.MarkEgressBlocked("http://172.17.0.1:3339")
 	mgr.mediaMgr.MarkEgressBlocked("socks5://172.17.0.1:9050")
 
-	if _, rel, err := mgr.acquireBrowser(); err != nil {
+	if _, rel, err := mgr.acquireBrowser(""); err != nil {
 		t.Fatalf("acquire: %v", err)
 	} else {
 		rel()
@@ -125,7 +125,7 @@ func TestBrowserLaunchUnchangedWhenNoProxyConfigured(t *testing.T) {
 		mu.Unlock()
 		return &rod.Browser{}, func() {}, nil
 	}
-	if _, rel, err := mgr.acquireBrowser(); err != nil {
+	if _, rel, err := mgr.acquireBrowser(""); err != nil {
 		t.Fatalf("acquire: %v", err)
 	} else {
 		rel()

@@ -59,6 +59,11 @@ type AccountSummary struct {
 	ExpiresAt    time.Time `json:"expires_at,omitempty"`
 	HasExpired   bool      `json:"has_expired"`
 	OAuthEnabled bool      `json:"oauth_enabled"`
+	// CookiesStored reports whether an imported Google session-cookie jar
+	// is on disk. Only the jar — never OAuth — signs the Meet tab in.
+	CookiesStored        bool      `json:"cookies_stored"`
+	CookieCount          int       `json:"cookie_count"`
+	CookieEarliestExpiry time.Time `json:"cookie_earliest_expiry,omitempty"`
 }
 
 type pendingAuth struct {

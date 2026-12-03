@@ -298,10 +298,39 @@ type Manager struct {
 	// "don't try".
 	netcap *netcap.Capability
 
-	// profileOwnerKey is the user the next browser launch is for (see
-	// applyPersistentProfile). Guarded by mu together with the sessions map;
-	// Start sets it before the session goroutine runs so the launch sees it.
-	profileOwnerKey string
+	// profileOwnerKey is gone: the owner used to ride on this manager-wide
+	// field, set by Start and read by a later, asynchronous browser launch —
+	// so a second user's Start could hand the first user's session the
+	// second user's profile. The owner now rides on the Session itself
+	// (Session.owner) and is passed to acquireBrowser by the session that
+	// owns the launch. See applyPersistentProfile.
+}
+
+// ErrGoogleCookiesExpired is returned by Start when the request carries
+// stored Google cookies whose required session cookies are missing or
+// expired. The caller must tell the user to re-export via /account; the
+// session must never silently fall back to a guest join.
+var ErrGoogleCookiesExpired = errors.New("stored Google cookies are expired or incomplete; please re-export them from your browser via /account")
+
+// validGoogleCookies drops expired cookies from the request jar. It
+// returns false when the required session cookie (SID) is missing or
+// expired — the jar cannot sign the bot in any more.
+func validGoogleCookies(cookies []*proto.NetworkCookieParam, now time.Time) ([]*proto.NetworkCookieParam, bool) {
+	var kept []*proto.NetworkCookieParam
+	sidOK := false
+	for _, c := range cookies {
+		if c == nil || strings.TrimSpace(c.Name) == "" {
+			continue
+		}
+		if c.Expires != 0 && !time.Unix(int64(c.Expires), 0).After(now) {
+			continue
+		}
+		kept = append(kept, c)
+		if c.Name == "SID" {
+			sidOK = true
+		}
+	}
+	return kept, sidOK
 }
 
 // warmBrowser holds a pre-launched, idle browser waiting for a session.
@@ -612,6 +641,19 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 		return nil, fmt.Errorf("%w: install yt-dlp or set download.enabled to use Download & Stream", ErrDownloadUnavailable)
 	}
 
+	// Signed-in was requested: the jar must still be able to sign in.
+	// An expired/missing SID fails the launch HERE, before Chromium even
+	// starts — never a silent guest join, never a session that looks
+	// signed-in until Google refuses it at the door.
+	googleCookies := req.GoogleCookies
+	if len(googleCookies) > 0 {
+		kept, ok := validGoogleCookies(googleCookies, time.Now())
+		if !ok {
+			return nil, ErrGoogleCookiesExpired
+		}
+		googleCookies = kept
+	}
+
 	audioLang := NormalizeAudioLang(req.AudioLang)
 	if strings.TrimSpace(req.AudioLang) == "" {
 		if m.mediaCfg.DefaultAudioLang != "" {
@@ -665,7 +707,8 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 		autoAdvance:       autoAdvance,
 		rng:               mathrand.New(mathrand.NewSource(time.Now().UnixNano())),
 		adSkipEnabled:     m.mediaCfg.SkipYouTubeAds,
-		googleCookies:     req.GoogleCookies,
+		googleCookies:     googleCookies,
+		owner:             m.cleanProfileOwner(req.Owner),
 		guestNameOverride: req.GuestName,
 	}
 	s.InitQueue(media.URL, req.Queue)
@@ -707,9 +750,6 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 	}
 	m.pruneFinishedLocked()
 	m.sessions[id] = s
-	// The browser launch for THIS session resolves the persistent profile from
-	// the owner key; set it before run() fires so the first launch sees it.
-	m.profileOwnerKey = m.cleanProfileOwner(req.Owner)
 	m.mu.Unlock()
 
 	go s.run()
@@ -767,10 +807,10 @@ func (m *Manager) SetEgressOverride(proxy string, meetViaProxy bool) {
 	m.log.Infof("[PIPELINE:browser] egress override: proxy=%s (meet_via_proxy=%t)", proxy, meetViaProxy)
 }
 
-func (m *Manager) acquireBrowser() (*rod.Browser, func(), error) {
+func (m *Manager) acquireBrowser(owner string) (*rod.Browser, func(), error) {
 	opts := launchOptions{browser: m.browserCfg, meet: m.meetCfg, forMeet: true}
 	m.applyMediaEgress(&opts)
-	m.applyPersistentProfile(&opts)
+	m.applyPersistentProfile(&opts, owner)
 
 	if !m.browserCfg.PerSession {
 		m.sharedMu.Lock()
@@ -823,11 +863,18 @@ func (m *Manager) acquireBrowser() (*rod.Browser, func(), error) {
 		}, nil
 	}
 
-	dir, err := tempProfileDir()
-	if err != nil {
-		return nil, nil, err
+	// Per-session mode: the persistent profile, when it applied, already
+	// set opts.userData — a temp dir here used to OVERWRITE it
+	// unconditionally, so the "persistent profile" never survived a launch
+	// in the default per-session configuration. Only fall back to a
+	// throwaway temp profile when no persistent one was resolved.
+	if opts.userData == "" {
+		dir, err := tempProfileDir()
+		if err != nil {
+			return nil, nil, err
+		}
+		opts.userData = dir
 	}
-	opts.userData = dir
 
 	// Persistent cache: exclusive dir from the recycle pool (nil pool when
 	// caching is disabled). Release returns it for the next launch.
@@ -902,12 +949,16 @@ func (m *Manager) applyMediaEgress(opts *launchOptions) {
 }
 
 // applyPersistentProfile points this launch at the owning user's persistent
-// Chromium profile when browser.profile_dir is configured. The owner comes from
-// the session the launch is for (m.profileOwner is set by Start/StartRequest
-// plumbing); with no owner or no configured root the launch keeps the
-// historical throwaway temp profile.
-func (m *Manager) applyPersistentProfile(opts *launchOptions) {
-	owner := strings.TrimSpace(m.profileOwnerKey)
+// Chromium profile when browser.profile_dir is configured. The owner comes
+// from the session the launch is for; with no owner or no configured root
+// the launch keeps the historical throwaway temp profile. A shared browser
+// (per_session=false) never gets a persistent profile: one Chromium process
+// would serve every user from the first owner's directory.
+func (m *Manager) applyPersistentProfile(opts *launchOptions, owner string) {
+	if !m.browserCfg.PerSession {
+		return
+	}
+	owner = strings.TrimSpace(owner)
 	if owner == "" {
 		return
 	}
