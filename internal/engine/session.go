@@ -56,6 +56,19 @@ const (
 	// maxPrejoinClicks bounds consecutive unconfirmed clicks before the loop
 	// escalates to a full page reload instead of clicking into the same page.
 	maxPrejoinClicks = 3
+	// maxPrejoinReloads bounds reloads spent on a prejoin screen that
+	// swallows every Join click: past this the join fails fast with the
+	// honest reason instead of looping reloads until the deadline.
+	maxPrejoinReloads = 3
+	// maxSigninClicks bounds "Continue as guest" clicks on one sign-in
+	// dialog episode: past this the dialog is declared stuck and the join
+	// fails fast instead of clicking into a dialog Google ignores.
+	maxSigninClicks = 3
+	// prejoinNoButtonTimeout bounds a prejoin screen that never offers a
+	// clickable Join button (button disabled after the name fill, or absent
+	// entirely): past this the join fails fast naming the stuck prejoin
+	// screen instead of polling it until the deadline.
+	prejoinNoButtonTimeout = 60 * time.Second
 	// maxMeetingConfirmChecks bounds the meeting-entry self-check: how many
 	// observation rounds a "meeting" stage verdict may stay uncorroborated by
 	// verifyInMeeting before it is accepted anyway (the watch loop keeps
@@ -1993,6 +2006,30 @@ func (s *Session) joinMeeting() error {
 	// every ~1s is pure CDP churn, and the tab is activated on entry too.
 	prejoinEntered := false
 
+	// Sign-in dialog episode bookkeeping. One episode is one continuous run
+	// of signin-dialog observations; it ends when the dialog clears (the
+	// guest click worked) or the page leaves the dialog. signinClicks
+	// counts "Continue as guest" clicks in this episode; past
+	// maxSigninClicks the dialog is declared stuck and the join fails fast.
+	var signinSince time.Time
+	signinClicks := 0
+
+	// Blocked-page observation: the last blocked excerpt and whether any
+	// blocked page actually said the meeting hadn't started. The timeout
+	// error quotes these instead of asserting a host gate Google never
+	// named (session s-6b7d9068: the page said "no one can join unless
+	// invited or admitted by the host" — never "the host hasn't started").
+	lastBlockedInfo := ""
+	sawHostNotStarted := false
+
+	// Prejoin stuck-screen bookkeeping. noJoinSince marks when the prejoin
+	// screen last offered no clickable Join button; prejoinReloads counts
+	// reloads spent on a prejoin screen that swallows every Join click.
+	// Either bound trips a fail-fast with the honest reason instead of a
+	// silent reload loop until the deadline.
+	var noJoinSince time.Time
+	prejoinReloads := 0
+
 	computeReloadInterval := func(attempts int) time.Duration {
 		var base time.Duration
 		switch {
@@ -2011,6 +2048,23 @@ func (s *Session) joinMeeting() error {
 		return base + jitter
 	}
 	currentReloadWait := computeReloadInterval(0)
+
+	// reenter reloads the meeting page and immediately re-reads it, so every
+	// re-entry attempt leaves a FRESH observation in the log. The old loop
+	// only logged on stage change, so 19 reloads of a still-blocked page
+	// (session s-6b7d9068) left a single classification line and nobody
+	// could tell from the log what the page showed after each reload — or
+	// whether the loop had re-read it at all. The fresh stage also seeds
+	// lastStage, so the loop-top observer does not log the same stage twice.
+	reenter := func(attempt int) error {
+		if err := s.reopenMeet(); err != nil {
+			return err
+		}
+		stage, info := s.meetStage()
+		lastStage = stage
+		s.log.Infof("[PIPELINE:meet] session %s: re-entry attempt %d: fresh page stage=%s %q", s.ID, attempt, stage, info)
+		return nil
+	}
 
 	for time.Now().Before(deadline) {
 		if s.ctx.Err() != nil {
@@ -2039,9 +2093,14 @@ func (s *Session) joinMeeting() error {
 		}
 		if stage != "prejoin" {
 			prejoinEntered = false
+			noJoinSince = time.Time{}
+		}
+		if stage != "signin-dialog" {
+			signinSince = time.Time{}
+			signinClicks = 0
 		}
 		switch stage {
-		case "meeting", "lobby", "blocked", "login", "prejoin":
+		case "meeting", "lobby", "blocked", "login", "prejoin", "signin-dialog":
 			botcheckOnly = false
 		}
 		switch stage {
@@ -2099,7 +2158,7 @@ func (s *Session) joinMeeting() error {
 				lobbyReloads++
 				s.log.Infof("[PIPELINE:meet] session %s: lobby never admitted after %s, re-requesting entry to knock again (attempt %d)",
 					s.ID, waited.Round(time.Second), lobbyReloads)
-				if err := s.reopenMeet(); err != nil {
+				if err := reenter(lobbyReloads); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
 				lobbySince = time.Now()
@@ -2112,23 +2171,45 @@ func (s *Session) joinMeeting() error {
 			if phrase := blockedFatalPhrase(info); phrase != "" {
 				return fmt.Errorf("cannot join this meeting: %s", phrase)
 			}
-			// Host-gated: Meet only lets people in after the meeting's opener
-			// has joined. The blocked page also bounces back to Meet's home
-			// screen after ~60 s, so re-request entry on a bounded cadence
+			// The blocked page is NOT one undifferentiated "host gate":
+			// only a page whose own wording says the meeting hasn't
+			// started may be reported as "waiting for the host to start
+			// it". A page demanding a sign-in or a permission the guest
+			// flow cannot supply fails fast — no host arrival clears it,
+			// and waiting out the admit window would blame a host who
+			// cannot help. Anything else is the classic host-gated page
+			// ("no one can join unless invited or admitted by the host"):
+			// it clears once the host is in the call, so the loop waits —
+			// but the card quotes Google's refusal instead of asserting
+			// the meeting "is not open yet", which Google never said.
+			lastBlockedInfo = info
+			kind := blockedEntryKind(info)
+			switch kind {
+			case "guest-refused":
+				return fmt.Errorf("Google refuses guest entry to this meeting: %q — the page demands a sign-in or a permission a guest cannot supply, so waiting for the host cannot clear it. if the room is already open, connect a Google account via /account: Meet sometimes refuses guests that are not signed in", truncateStr(info, 200))
+			case "host-not-started":
+				sawHostNotStarted = true
+			}
+			resetClick()
+			extendWaitForHost()
+			if kind == "host-not-started" {
+				s.setState(StateWaitingForAdmission, "[4/6] Meeting hasn't started yet: waiting for the host to start it")
+			} else {
+				s.setState(StateWaitingForAdmission, "[4/6] Google won't let guests in yet — waiting for the host gate to lift")
+			}
+			// The blocked page also bounces back to Meet's home screen
+			// after ~60 s, so re-request entry on a bounded cadence
 			// until the gate lifts. The card keeps a stable detail string (no
 			// attempt counter): the counter belongs to the log, where it costs
 			// nothing, not to the dashboard text where every increment forces
 			// a message edit and a state-file rewrite.
-			resetClick()
-			extendWaitForHost()
-			s.setState(StateWaitingForAdmission, "[4/6] Meeting not open yet: waiting for host to start it")
 			interval := currentReloadWait
 			if time.Since(s.lastMeetLoad) >= interval {
 				reloadCount++
 				currentReloadWait = computeReloadInterval(reloadCount)
-				s.log.Infof("[PIPELINE:meet] session %s: meeting not accepting guests, re-requesting entry (attempt %d, waited %s)",
-					s.ID, reloadCount, time.Since(hostWaitStarted).Round(time.Second))
-				if err := s.reopenMeet(); err != nil {
+				s.log.Infof("[PIPELINE:meet] session %s: meeting not accepting guests (%s), re-requesting entry (attempt %d, waited %s)",
+					s.ID, kind, reloadCount, time.Since(hostWaitStarted).Round(time.Second))
+				if err := reenter(reloadCount); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
 				pace = 2 * time.Second
@@ -2144,7 +2225,7 @@ func (s *Session) joinMeeting() error {
 					}
 					pace = remaining
 				}
-				s.logHostWait(&lastWaitNote, "blocked", "meeting not accepting guests yet", reloadCount, hostWaitStarted)
+				s.logHostWait(&lastWaitNote, "blocked", "meeting not accepting guests yet ("+kind+")", reloadCount, hostWaitStarted)
 			}
 		case "login":
 			// A sign-in screen is not proof the meeting requires sign-in.
@@ -2172,7 +2253,7 @@ func (s *Session) joinMeeting() error {
 				currentReloadWait = computeReloadInterval(reloadCount)
 				s.log.Infof("[PIPELINE:meet] session %s: sign-in screen is the bounced home page, re-requesting entry as a guest (attempt %d, waited %s)",
 					s.ID, reloadCount, time.Since(hostWaitStarted).Round(time.Second))
-				if err := s.reopenMeet(); err != nil {
+				if err := reenter(reloadCount); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
 				pace = 2 * time.Second
@@ -2228,7 +2309,7 @@ func (s *Session) joinMeeting() error {
 					botcheckReloads++
 					s.log.Infof("[PIPELINE:meet] session %s: browser verification unresolved after %s, reloading the meeting page (attempt %d/%d)",
 						s.ID, waited.Round(time.Second), botcheckReloads, botcheckMaxReloads)
-					if err := s.reopenMeet(); err != nil {
+					if err := reenter(botcheckReloads); err != nil {
 						return fmt.Errorf("reload the meeting page: %w", err)
 					}
 					botcheckSince = time.Now()
@@ -2242,6 +2323,44 @@ func (s *Session) joinMeeting() error {
 			} else {
 				pace = 2 * time.Second
 				s.logHostWait(&lastWaitNote, "botcheck", "browser verification running, waiting for the prejoin screen", botcheckReloads, botcheckSince)
+			}
+		case "signin-dialog":
+			// Google's sign-in dialog, served to signed-out guests before
+			// (or over) the prejoin screen. The ONLY correct move is
+			// "Continue as guest": filling the name or clicking Join while
+			// the dialog is present is a click Google ignores — the page
+			// then serves the blocked screen and the loop waits out a gate
+			// that can never lift (session s-6b7d9068). So the name fill
+			// and the Join click are both forbidden here; the click is
+			// verified by a fresh re-classification, and a dialog that
+			// swallows maxSigninClicks clicks fails fast with the honest
+			// reason instead of looping until the deadline.
+			resetClick()
+			if signinSince.IsZero() {
+				signinSince = time.Now()
+			}
+			s.setState(StateJoining, "[4/6] Google asks how to join — continuing as a guest…")
+			clicked := s.clickContinueAsGuest()
+			signinClicks++
+			if !clicked {
+				s.log.Warnf("[PIPELINE:meet] session %s: sign-in dialog present but no \"Continue as guest\" button could be clicked (attempt %d/%d)", s.ID, signinClicks, maxSigninClicks)
+			}
+			// Verify the dialog is gone before doing anything else: a
+			// fresh classification, not an assumption. Meet needs a beat
+			// to render the prejoin screen after the click.
+			if err := s.ctxSleep(1 * time.Second); err != nil {
+				return err
+			}
+			afterStage, afterInfo := s.meetStage()
+			lastStage = afterStage
+			s.log.Infof("[PIPELINE:meet] session %s: after \"Continue as guest\" (click %d): fresh stage=%s %q", s.ID, signinClicks, afterStage, afterInfo)
+			if afterStage == "signin-dialog" {
+				if signinClicks >= maxSigninClicks {
+					return fmt.Errorf("meet join failed: Google's sign-in dialog would not dismiss — \"Continue as guest\" had no effect after %d clicks in %s (the dialog may render where the bot cannot click it). the guest name was never filled and Join was never clicked behind the dialog", signinClicks, time.Since(signinSince).Round(time.Second))
+				}
+				pace = 2 * time.Second
+			} else {
+				pace = 900 * time.Millisecond
 			}
 		case "prejoin":
 			s.setState(StateJoining, "[4/6] Prejoin screen: preparing and joining")
@@ -2258,21 +2377,60 @@ func (s *Session) joinMeeting() error {
 			// while the field is empty, and clickJoin skips disabled
 			// buttons — so a failed fill must NOT be followed by a click,
 			// or the loop spins in prejoin forever clicking nothing. A
+			// The name field gates the Join button: Meet keeps it disabled
+			// while the field is empty, and clickJoin skips disabled
+			// buttons — so a failed fill must NOT be followed by a click,
+			// or the loop spins in prejoin forever clicking nothing. A
 			// page with no name field at all (knock-only prejoin) is not
 			// a fill failure and still clicks.
-			if filled, namePresent := s.fillGuestNameDetailed(); namePresent && !filled {
+			filled, namePresent := s.fillGuestNameDetailed()
+			// The Join button gates entry too: verify it is actually
+			// clickable after the fill before any click is attempted.
+			joinPresent, joinEnabled := s.joinNowEnabled()
+			if joinEnabled {
+				noJoinSince = time.Time{}
+			}
+			switch {
+			case namePresent && !filled:
 				s.log.Warnf("[PIPELINE:meet] session %s: guest name field is present but could not be filled; not clicking Join", s.ID)
 				pace = 900 * time.Millisecond
-			} else if !clickAt.IsZero() && unlandedClicks >= maxPrejoinClicks {
+			case !joinEnabled:
+				// A Join button that exists but stays disabled after the
+				// fill (or no Join button at all) means Google has not
+				// enabled entry. There is nothing to click, so the loop
+				// waits for the button instead of clicking into the
+				// void — but only up to prejoinNoButtonTimeout: past that
+				// the join fails fast naming the stuck prejoin screen
+				// instead of polling it until the deadline.
+				if noJoinSince.IsZero() {
+					noJoinSince = time.Now()
+					if joinPresent {
+						s.log.Warnf("[PIPELINE:meet] session %s: Join button is present but disabled after the name fill; not clicking until Google enables it", s.ID)
+					} else {
+						s.log.Warnf("[PIPELINE:meet] session %s: prejoin screen offers no Join button; waiting for one to appear", s.ID)
+					}
+				}
+				if waited := time.Since(noJoinSince); waited >= prejoinNoButtonTimeout {
+					return fmt.Errorf("meet join failed: the prejoin screen never offered a clickable Join button after %s (name filled: %v, button present: %v) — Google did not enable entry, so no Join click was ever possible", waited.Round(time.Second), filled, joinPresent)
+				}
+				pace = 900 * time.Millisecond
+			case !clickAt.IsZero() && unlandedClicks >= maxPrejoinClicks:
 				// The page swallowed click after click; only a full reload can
-				// move it forward.
-				s.log.Infof("[PIPELINE:meet] session %s: %d join clicks never left the prejoin screen, reloading the page", s.ID, unlandedClicks)
+				// move it forward — but only a bounded number of times. Past
+				// maxPrejoinReloads reloads the join fails fast: Google
+				// ignored every Join click, and looping reloads until the
+				// deadline would only repeat the same ignored click.
+				prejoinReloads++
+				if prejoinReloads > maxPrejoinReloads {
+					return fmt.Errorf("meet join failed: %d Join clicks never left the prejoin screen across %d page reloads — Google ignored every Join click (the guest identity may never have been established); not looping reloads", unlandedClicks, prejoinReloads-1)
+				}
+				s.log.Infof("[PIPELINE:meet] session %s: %d join clicks never left the prejoin screen, reloading the page (reload %d/%d)", s.ID, unlandedClicks, prejoinReloads, maxPrejoinReloads)
 				resetClick()
-				if err := s.reopenMeet(); err != nil {
+				if err := reenter(prejoinReloads); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
 				pace = 2 * time.Second
-			} else if clickAt.IsZero() || time.Since(clickAt) >= clickRetryWait(clickLabel) {
+			case clickAt.IsZero() || time.Since(clickAt) >= clickRetryWait(clickLabel):
 				// First click on this page, or the previous click stayed
 				// unconfirmed past its label-aware budget: click again.
 				if !clickAt.IsZero() {
@@ -2292,7 +2450,9 @@ func (s *Session) joinMeeting() error {
 				} else {
 					pace = 900 * time.Millisecond
 				}
-			} else {
+			default:
+				// A click is already in flight and still inside its
+				// label-aware budget: wait it out.
 				pace = 900 * time.Millisecond
 			}
 		default:
@@ -2313,7 +2473,22 @@ func (s *Session) joinMeeting() error {
 		return fmt.Errorf("meet join timed out after %s: Google's browser verification never resolved (browser verification stalled; last stage=%s, reloads=%d). no knock was sent and no host admission was awaited — retry later or from a non-datacenter network", timeout, lastStage, botcheckReloads)
 	}
 	if !hostWaitStarted.IsZero() {
-		return fmt.Errorf("timed out waiting %s for the meeting to accept guests: Google's host gate refused every entry attempt (no one can join a meeting unless invited or admitted by the host). the meeting opener must be inside the call with the account that created the link — the bot joins automatically the moment the room opens. if the room is already open, connect a Google account via /account: Meet sometimes refuses guests that are not signed in", deadline.Sub(hostWaitStarted).Round(time.Second))
+		// Honest by construction: the error quotes what Google's page
+		// actually said (lastBlockedInfo) and names both configured
+		// budgets — the join timeout that bounded the first attempt and
+		// the admit wait that extended the deadline once a host wait
+		// started. The 5-minute effective wait is join_timeout_seconds
+		// (120s) PLUS admit_wait_seconds (300s), not either alone. And
+		// "the host hasn't started the meeting" is claimed only when a
+		// blocked page actually said so (sawHostNotStarted); otherwise
+		// the error says what is known — Google kept refusing guest
+		// entry — and offers the two live possibilities instead of
+		// presenting the bot's inference as Google's fact.
+		waited := deadline.Sub(hostWaitStarted).Round(time.Second)
+		if sawHostNotStarted {
+			return fmt.Errorf("timed out waiting %s for the meeting to accept guests (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google said the meeting hadn't started — the meeting opener must be inside the call with the account that created the link; the bot joins automatically the moment the room opens", waited, timeout, admitWait, reloadCount, lastBlockedInfo)
+		}
+		return fmt.Errorf("timed out waiting %s for the meeting to accept guests (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google kept refusing guest entry without saying the meeting hadn't started — the host may not have started the meeting yet, or guests may need an invitation or admission; if the room is already open, connect a Google account via /account: Meet sometimes refuses guests that are not signed in", waited, timeout, admitWait, reloadCount, lastBlockedInfo)
 	}
 	return fmt.Errorf("meet join timed out after %s (stage=%s)", timeout, lastStage)
 }

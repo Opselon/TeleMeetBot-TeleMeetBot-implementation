@@ -198,7 +198,15 @@ func (s *Session) prepareLocalMedia() error {
 		s.mu.Unlock()
 	}()
 
+	// Time the fetch itself: the stage tracker times step 1 ("download") by
+	// "[1/6]" setState tags, but those tags fire out of order across the
+	// concurrent legs, so the tag span closed at the Chromium-launch time
+	// (4.8s in session s-6b7d9068) while the real fetch took 29.6s. The
+	// measured fetch is ground truth for the download step and replaces
+	// the tag span on the card.
+	dlStarted := time.Now()
 	res, err := s.downloadMedia(s.downloadCtx(), target)
+	dlElapsed := time.Since(dlStarted)
 	if err != nil {
 		// A cancelled download must not leave its partial file behind.
 		// The manager sweeps on failure, but the session teardown path
@@ -215,6 +223,7 @@ func (s *Session) prepareLocalMedia() error {
 	if res == nil || strings.TrimSpace(res.LocalURL) == "" {
 		return errors.New("download produced no local file")
 	}
+	s.recordStageDuration(1, dlElapsed)
 	// Lease before the local file is recorded, so the janitor cannot delete
 	// it between the download completing and the session owning it.
 	s.leaseMedia(res)

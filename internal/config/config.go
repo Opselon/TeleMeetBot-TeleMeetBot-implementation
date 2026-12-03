@@ -231,11 +231,18 @@ type MeetConfig struct {
 	// CaptureSource must match the auto-select desktop-capture-source value:
 	// for "tab" it is the media tab title, for "screen" it is e.g.
 	// "Entire screen (monitor 1)".
-	CaptureSource         string `yaml:"capture_source"`
-	JoinTimeoutSeconds    int    `yaml:"join_timeout_seconds"`
-	PresentTimeoutSeconds int    `yaml:"present_timeout_seconds"`
-	// AdmitWaitSeconds is how long to wait in the "ask to join" lobby before
-	// reporting an error (0 waits forever).
+	CaptureSource string `yaml:"capture_source"`
+	// JoinTimeoutSeconds bounds the initial join attempt. Once a host wait
+	// starts, AdmitWaitSeconds extends the deadline past the wait's start
+	// (see below), so the effective wait can exceed this value.
+	JoinTimeoutSeconds    int `yaml:"join_timeout_seconds"`
+	PresentTimeoutSeconds int `yaml:"present_timeout_seconds"`
+	// AdmitWaitSeconds bounds the host-gate/lobby patience: once a host
+	// wait starts (blocked page, knock lobby, bounced sign-in screen), the
+	// join deadline is EXTENDED by this long past the wait's start. The
+	// effective wait is therefore join_timeout_seconds + admit_wait_seconds
+	// (defaults 120s + 300s = 5m), not either value alone — the timeout
+	// error names both. 0 keeps the 300s default (it does not wait forever).
 	AdmitWaitSeconds int `yaml:"admit_wait_seconds"`
 }
 
