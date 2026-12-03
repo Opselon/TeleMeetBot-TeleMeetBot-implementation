@@ -19,9 +19,15 @@ import (
 // Google ignored the click (no guest identity was ever established) and
 // served the blocked page, and the loop then waited out 5 minutes on a gate
 // that could never lift, reporting the bot's own inference ("Meeting not
-// open yet: waiting for host to start it") as Google's fact. Each test below
+// never wait out the admit window blaming the host gate. Each test below
 // names the pre-fix behaviour it pins; fail-before was verified by running
 // the same tests against the pre-fix code (git stash of the fix, tests kept).
+//
+// Persistent-profile rework (2026-12-04): the dialog is now cleared by
+// "Sign in with Google" only — the "Continue as guest" click is gone
+// (no guest join under any circumstances). T2 below pins the sign-in
+// click; the guest button is still rendered by Google (and still a
+// classifier signal) but must never be clicked.
 
 // fakeSigninDialogPage mimics Google's sign-in dialog over the prejoin
 // screen, transcribed from the parent's own browser check (2026-12-03
@@ -30,8 +36,11 @@ import (
 // "Continue as guest" / "Sign in with Google". The prejoin screen (name
 // input + Join now, disabled until the name is filled) sits behind the
 // modal. A Join click made while the dialog is visible is IGNORED — that
-// is the live behaviour the old loop tripped over — while "Continue as
-// guest" dismisses the dialog and reveals the prejoin screen.
+// is the live behaviour the old loop tripped over — while "Sign in with
+// Google" dismisses the dialog and reveals the prejoin screen (the
+// persistent profile is already signed in, so the click signs in as the
+// profile's account). The guest button is still rendered, and the bot
+// must never click it.
 const fakeSigninDialogPage = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Meet</title></head>
 <body>
@@ -49,12 +58,17 @@ const fakeSigninDialogPage = `<!doctype html>
   </div>
 <script>
   window.__guestClicks = 0;
+  window.__signinClicks = 0;
   window.__joinClicks = 0;
   document.getElementById('name').addEventListener('input', function () {
     document.getElementById('join').disabled = this.value.trim() === '';
   });
   document.getElementById('guest').addEventListener('click', function () {
     window.__guestClicks++;
+    document.getElementById('dialog').style.display = 'none';
+  });
+  document.getElementById('signin').addEventListener('click', function () {
+    window.__signinClicks++;
     document.getElementById('dialog').style.display = 'none';
   });
   document.getElementById('join').addEventListener('click', function () {
@@ -68,9 +82,10 @@ const fakeSigninDialogPage = `<!doctype html>
 </body></html>`
 
 // fakeBlockedSigninPage is a blocked page that demands a sign-in: Google
-// refuses the guest outright. No host arrival clears this — the guest flow
-// cannot supply a sign-in — so the join must fail fast with the honest
-// reason, never wait out the admit window blaming the host gate.
+// refuses the stored profile outright. No host arrival clears this —
+// the profile cannot supply what the page demands — so the join must
+// fail fast with the honest reason, never wait out the admit window
+// blaming the host gate.
 const fakeBlockedSigninPage = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Meet</title></head>
 <body>
@@ -141,12 +156,13 @@ func TestIntegrationSigninDialogClassifiesBeforePrejoin(t *testing.T) {
 	}
 }
 
-// TestIntegrationSigninDialogGuestClickJoins (T2): the full flow — the bot
-// must click "Continue as guest" exactly once, then fill the name and click
-// Join now exactly once, and land in the meeting. Pre-fix the bot filled the
-// name and clicked Join behind the modal (the fake ignores that click, like
-// Google), so the join never landed and the loop timed out.
-func TestIntegrationSigninDialogGuestClickJoins(t *testing.T) {
+// TestIntegrationSigninDialogSigninClickJoins (T2): the full flow — the bot
+// must click "Sign in with Google" exactly once (and never "Continue as
+// guest"), then fill the name and click Join now exactly once, and land in
+// the meeting. Pre-fix the bot filled the name and clicked Join behind the
+// modal (the fake ignores that click, like Google), so the join never
+// landed and the loop timed out.
+func TestIntegrationSigninDialogSigninClickJoins(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
@@ -166,24 +182,27 @@ func TestIntegrationSigninDialogGuestClickJoins(t *testing.T) {
 		t.Fatalf("joinMeeting failed on a sign-in dialog over an open meeting: %v", err)
 	}
 	if d := time.Since(start); d > 20*time.Second {
-		t.Fatalf("sign-in dialog join took %v; Continue as guest must clear the dialog fast", d)
+		t.Fatalf("sign-in dialog join took %v; Sign in with Google must clear the dialog fast", d)
 	}
-	if got := evaluate(t, page, `String(window.__guestClicks)`); got != "1" {
-		t.Fatalf("Continue as guest clicked %s times, want exactly 1", got)
+	if got := evaluate(t, page, `String(window.__signinClicks)`); got != "1" {
+		t.Fatalf("Sign in with Google clicked %s times, want exactly 1", got)
+	}
+	if got := evaluate(t, page, `String(window.__guestClicks)`); got != "0" {
+		t.Fatalf("Continue as guest clicked %s times, want 0 — there is no guest join", got)
 	}
 	if got := evaluate(t, page, `String(window.__joinClicks)`); got != "1" {
 		t.Fatalf("Join now clicked %s times, want exactly 1 (after the dialog cleared, never behind it)", got)
 	}
 	if got := evaluate(t, page, `document.getElementById('name').value`); got != "TeleMeet Bot" {
-		t.Fatalf("name field = %q after joining, want the guest name", got)
+		t.Fatalf("name field = %q after joining, want the display name", got)
 	}
 }
 
 // TestBlockedEntryKind pins the split of a blocked excerpt into the three
 // kinds the join loop must not conflate: only Google's own "hasn't started"
 // wording may be reported as waiting for the host to start it; sign-in /
-// permission wording is a guest refusal no host arrival clears; everything
-// else is the classic waitable host gate.
+// permission wording is a sign-in refusal no host arrival clears;
+// everything else is the classic waitable host gate.
 func TestBlockedEntryKind(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -195,10 +214,10 @@ func TestBlockedEntryKind(t *testing.T) {
 		{"meeting has not started", "this meeting hasn't started yet — please wait for the host", "host-not-started"},
 		{"waiting for host to start", "waiting for the host to start the meeting", "host-not-started"},
 		{"host has not joined", "the host has not joined yet", "host-not-started"},
-		{"sign-in demanded", "you can't join this video call. sign in with your google account to join this meeting.", "guest-refused"},
-		{"signed-in account needed", "this meeting requires a signed in account", "guest-refused"},
-		{"permission needed", "you need permission to join this meeting", "guest-refused"},
-		{"not invited", "you're not invited to this meeting", "guest-refused"},
+		{"sign-in demanded", "you can't join this video call. sign in with your google account to join this meeting.", "signin-refused"},
+		{"signed-in account needed", "this meeting requires a signed in account", "signin-refused"},
+		{"permission needed", "you need permission to join this meeting", "signin-refused"},
+		{"not invited", "you're not invited to this meeting", "signin-refused"},
 		{"empty", "", "host-gated"},
 	}
 	for _, tc := range cases {
@@ -211,10 +230,10 @@ func TestBlockedEntryKind(t *testing.T) {
 }
 
 // TestIntegrationBlockedSigninFailsFastHonestly (T3): a blocked page that
-// demands a sign-in must fail fast with an error naming the guest refusal —
-// never wait out the admit window and never blame the host gate. Pre-fix
-// the loop waited the whole admit window and timed out with the host-gate
-// error.
+// demands a sign-in must fail fast with an error naming the sign-in
+// refusal of the stored profile — never wait out the admit window and
+// never blame the host gate. Pre-fix the loop waited the whole admit
+// window and timed out with the host-gate error.
 func TestIntegrationBlockedSigninFailsFastHonestly(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
@@ -239,8 +258,11 @@ func TestIntegrationBlockedSigninFailsFastHonestly(t *testing.T) {
 		t.Fatalf("sign-in refusal took %v to fail; it must fail fast, not wait out the admit window", d)
 	}
 	lower := strings.ToLower(err.Error())
-	if !strings.Contains(lower, "guest entry") && !strings.Contains(lower, "sign-in") {
-		t.Fatalf("error = %v, want it to name the guest-entry refusal", err)
+	if !strings.Contains(lower, "sign-in") && !strings.Contains(lower, "signed-in profile") {
+		t.Fatalf("error = %v, want it to name the sign-in refusal", err)
+	}
+	if strings.Contains(lower, "guest entry") {
+		t.Fatalf("error = %v, must not describe the refusal as a guest-entry problem — the bot joins signed in", err)
 	}
 	if strings.Contains(lower, "host gate") || strings.Contains(lower, "waiting for host to start") {
 		t.Fatalf("error = %v, must not blame the host gate for a sign-in refusal", err)

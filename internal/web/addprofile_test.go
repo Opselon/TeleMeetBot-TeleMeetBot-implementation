@@ -17,17 +17,15 @@ import (
 // fakeAddProfileSession is a controllable stand-in for the engine's live
 // browser. No Chromium, no real cookies: values are clearly fake.
 type fakeAddProfileSession struct {
-	mu         sync.Mutex
-	closed     int
-	shots      int
-	typed      []string
-	clicks     [][2]float64
-	keys       []string
-	signedIn   bool
-	identity   AddProfileIdentity
-	shotBytes  []byte
-	exportErr  error
-	cookiesOut []byte
+	mu        sync.Mutex
+	closed    int
+	shots     int
+	typed     []string
+	clicks    [][2]float64
+	keys      []string
+	signedIn  bool
+	identity  AddProfileIdentity
+	shotBytes []byte
 }
 
 func (f *fakeAddProfileSession) Screenshot() ([]byte, error) {
@@ -70,13 +68,6 @@ func (f *fakeAddProfileSession) CheckSignedIn() (AddProfileIdentity, error) {
 	return AddProfileIdentity{}, nil
 }
 
-func (f *fakeAddProfileSession) ExportCookies() ([]byte, error) {
-	if f.exportErr != nil {
-		return nil, f.exportErr
-	}
-	return f.cookiesOut, nil
-}
-
 func (f *fakeAddProfileSession) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -104,7 +95,7 @@ func (b *fakeAddProfileBackend) StartAddProfile(ctx context.Context, owner strin
 	if b.startErr != nil {
 		return nil, b.startErr
 	}
-	s := &fakeAddProfileSession{cookiesOut: []byte("# Netscape HTTP Cookie File\n.fake.test\tTRUE\t/\tTRUE\t9999999999\tSID\tfake-test-value\n")}
+	s := &fakeAddProfileSession{}
 	b.sessions = append(b.sessions, s)
 	return s, nil
 }
@@ -159,7 +150,6 @@ type addProfileTestRig struct {
 type completedCall struct {
 	userID      int64
 	name, email string
-	cookies     []byte
 }
 
 func newAddProfileRig(t *testing.T) *addProfileTestRig {
@@ -167,10 +157,10 @@ func newAddProfileRig(t *testing.T) *addProfileTestRig {
 	backend := &fakeAddProfileBackend{}
 	log := &recordingLogger{}
 	rig := &addProfileTestRig{backend: backend, log: log}
-	svc, err := NewAddProfileService(backend, "https://googlemeet.legoten.com", log, func(userID int64, name, email string, cookies []byte) {
+	svc, err := NewAddProfileService(backend, "https://googlemeet.legoten.com", log, func(userID int64, name, email string) {
 		rig.completedMu.Lock()
 		defer rig.completedMu.Unlock()
-		rig.completed = append(rig.completed, completedCall{userID, name, email, cookies})
+		rig.completed = append(rig.completed, completedCall{userID, name, email})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -269,10 +259,10 @@ func TestAddProfileLinkFormat(t *testing.T) {
 }
 
 func TestAddProfileRejectsHTTPBaseURL(t *testing.T) {
-	if _, err := NewAddProfileService(&fakeAddProfileBackend{}, "http://googlemeet.legoten.com", &recordingLogger{}, func(int64, string, string, []byte) {}); err == nil {
+	if _, err := NewAddProfileService(&fakeAddProfileBackend{}, "http://googlemeet.legoten.com", &recordingLogger{}, func(int64, string, string) {}); err == nil {
 		t.Fatal("an http base URL must be refused")
 	}
-	if _, err := NewAddProfileService(&fakeAddProfileBackend{}, "https://googlemeet.legoten.com", &recordingLogger{}, func(int64, string, string, []byte) {}); err != nil {
+	if _, err := NewAddProfileService(&fakeAddProfileBackend{}, "https://googlemeet.legoten.com", &recordingLogger{}, func(int64, string, string) {}); err != nil {
 		t.Fatalf("an https base URL must be accepted: %v", err)
 	}
 }
@@ -448,7 +438,8 @@ func TestAddProfileSignInDetectionAndSingleUse(t *testing.T) {
 	if got := sess.closeCount(); got != 1 {
 		t.Fatalf("browser closed %d times after sign-in, want 1", got)
 	}
-	// onCompleted must fire (async) with the exported cookies.
+	// onCompleted must fire (async) with the signed-in identity — and
+	// nothing else: there is no cookie export any more.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		rig.completedMu.Lock()
@@ -467,9 +458,6 @@ func TestAddProfileSignInDetectionAndSingleUse(t *testing.T) {
 	c := rig.completed[0]
 	if c.userID != 5094837833 || c.email != "test-user@example.invalid" || c.name != "Test User" {
 		t.Fatalf("onCompleted = %+v, want the signed-in identity", c)
-	}
-	if !strings.Contains(string(c.cookies), "SID") {
-		t.Fatalf("onCompleted cookies = %q, want the exported jar", string(c.cookies))
 	}
 
 	// Second use of the same link is rejected: single-use.

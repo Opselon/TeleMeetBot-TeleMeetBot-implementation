@@ -138,6 +138,51 @@ type fakeEngine struct {
 	// failSwitch makes the next SwitchMedia on the given session fail, so a
 	// test can exercise the error path of a media switch.
 	failSwitch map[string]bool
+	// profiles models the persistent Chromium profiles: an owner listed
+	// here with false has none, an owner absent from the map is assumed
+	// to have one (the common case — tests that launch a session do not
+	// have to set up a profile first). setProfile pins one owner
+	// either way for tests of the no-profile refusal.
+	profiles map[string]bool
+}
+
+// setProfile pins whether owner has a stored Google profile.
+func (f *fakeEngine) setProfile(owner string, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.profiles == nil {
+		f.profiles = map[string]bool{}
+	}
+	f.profiles[owner] = ok
+}
+
+// HasPersistentProfile reports whether owner has a stored profile.
+func (f *fakeEngine) HasPersistentProfile(owner string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.profiles == nil {
+		return true
+	}
+	if ok, listed := f.profiles[owner]; listed {
+		return ok
+	}
+	return true
+}
+
+// RemovePersistentProfile wipes the owner's stored profile in the fake.
+func (f *fakeEngine) RemovePersistentProfile(owner string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.profiles != nil {
+		if ok, listed := f.profiles[owner]; listed && !ok {
+			return errors.New("no Google profile stored for this user")
+		}
+	}
+	if f.profiles == nil {
+		f.profiles = map[string]bool{}
+	}
+	f.profiles[owner] = false
+	return nil
 }
 
 func (f *fakeEngine) addSession(s *engine.Session) {

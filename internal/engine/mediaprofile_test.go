@@ -1,22 +1,22 @@
 package engine
 
 import (
-	"strings"
+	"path/filepath"
 	"testing"
 
 	"github.com/go-rod/rod"
 )
 
-// TestAcquireBrowserAlwaysUsesTempProfile pins the retired persistent
-// profile: with browser.profile_dir configured, with an owner, per-session
-// or shared — every launch gets a throwaway temp profile (userData under
-// the temp tree, keepUserData false). The cookie string is injected fresh
-// per session; nothing about the sign-in lives in a profile directory.
-// The old tests pinned the opposite (per-owner directories under the
-// profile root); that design is what made every re-add a no-op — the
-// sign-in browser read the stale seeded cookies back from the shared
-// profile and exported them as a fresh sign-in.
-func TestAcquireBrowserAlwaysUsesTempProfile(t *testing.T) {
+// TestAcquireBrowserUsesPersistentProfile pins the one launch path:
+// with browser.profile_dir configured, every launch — per-session or
+// shared-configured, any owner — gets that owner's persistent profile
+// (<ProfileDir>/<owner>/, keepUserData). The sign-in lives in the
+// profile directory, so nothing about it may be thrown away at close.
+// (The old test pinned the opposite — a throwaway temp profile per
+// launch with cookie-string injection. That architecture is gone:
+// cookie replay into a fresh profile does not hold a Google session,
+// live-proved 2026-12-03.)
+func TestAcquireBrowserUsesPersistentProfile(t *testing.T) {
 	root := t.TempDir()
 	for _, perSession := range []bool{true, false} {
 		var gotUserData string
@@ -31,29 +31,18 @@ func TestAcquireBrowserAlwaysUsesTempProfile(t *testing.T) {
 			gotUserData, gotKeep = opts.userData, opts.keepUserData
 			return nil, func() {}, nil
 		}
-		for _, owner := range []string{"5094837833", ""} {
+		for _, owner := range []string{"5094837833", "42"} {
 			if _, release, err := mgr.acquireBrowser(owner); err != nil {
 				t.Fatalf("acquireBrowser(perSession=%v, owner=%q): %v", perSession, owner, err)
 			} else {
 				release()
 			}
-			if gotKeep {
-				t.Fatalf("perSession=%v owner=%q: a temp profile must not be marked keepUserData", perSession, owner)
+			want := filepath.Join(root, owner)
+			if gotUserData != want {
+				t.Fatalf("perSession=%v owner=%q: launch userData = %q, want the persistent profile %q", perSession, owner, gotUserData, want)
 			}
-			if perSession {
-				if gotUserData == "" || !strings.Contains(gotUserData, "profile-") {
-					t.Fatalf("perSession=%v owner=%q: launch userData = %q, want a throwaway temp profile", perSession, owner, gotUserData)
-				}
-				if strings.HasPrefix(gotUserData, root) {
-					t.Fatalf("perSession=%v owner=%q: launch userData = %q, must not be under the retired profile dir", perSession, owner, gotUserData)
-				}
-			} else {
-				// Shared mode never sets a user-data-dir at all (rod
-				// uses its own temp dir): the point is that no owner
-				// directory is ever selected.
-				if gotUserData != "" {
-					t.Fatalf("perSession=%v owner=%q: shared launch userData = %q, want empty (no profile dir)", perSession, owner, gotUserData)
-				}
+			if !gotKeep {
+				t.Fatalf("perSession=%v owner=%q: the persistent profile must be kept on close (keepUserData)", perSession, owner)
 			}
 		}
 	}
@@ -84,5 +73,8 @@ func TestCleanProfileOwnerSanitises(t *testing.T) {
 	// path, and "acme.user" would otherwise be a hidden directory.
 	if got := mgr.cleanProfileOwner("aCme.USER-1_x"); got != "acme_user-1_x" {
 		t.Fatalf("upper case must be folded and punctuation collapsed, got %q", got)
+	}
+	if got := mgr.cleanProfileOwner("../etc/passwd"); got != "___etc_passwd" {
+		t.Fatalf("a hostile owner must collapse into a single safe directory name, got %q", got)
 	}
 }

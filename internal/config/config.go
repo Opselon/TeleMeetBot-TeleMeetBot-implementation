@@ -162,8 +162,9 @@ type BrowserConfig struct {
 	// falling back to rod's managed download.
 	Executable string `yaml:"executable"`
 	Headless   bool   `yaml:"headless"`
-	// PerSession launches one browser per meeting (isolation, more RAM).
-	// When false a single browser is shared, one tab per role.
+	// PerSession is RETIRED (2026-12-04, persistent-profile rework):
+	// sessions always launch their own browser on the owner's persistent
+	// profile now. Still parsed so old configs keep loading; ignored.
 	PerSession   bool     `yaml:"per_session"`
 	Display      string   `yaml:"display"` // e.g. ":99" when headless=false
 	WindowWidth  int      `yaml:"window_width"`
@@ -192,8 +193,9 @@ type BrowserConfig struct {
 	// resources across restarts. Only HTTP cache data is stored — never
 	// cookies, sessions or meeting state. Default true.
 	DiskCache *bool `yaml:"disk_cache"`
-	// WarmUp pre-launches one idle Chromium at startup so the first session
-	// skips the cold browser start (saves ~1-3s). Default false.
+	// WarmUp is RETIRED (2026-12-04, persistent-profile rework): the
+	// shared-browser warm-up pool it fed was deleted. Still parsed so old
+	// configs keep loading; ignored. Default false.
 	WarmUp bool `yaml:"warm_up"`
 	// ProfileDir stores Chromium user-data-dirs per USER under this root
 	// (<ProfileDir>/<owner>/), so cookies, local storage and the Google

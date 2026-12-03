@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/go-rod/rod"
+	"path/filepath"
+
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -91,9 +93,6 @@ func TestAddProfileSessionClosedMethodsFail(t *testing.T) {
 	if _, err := s.CheckSignedIn(); err == nil {
 		t.Fatal("CheckSignedIn on a closed session must fail")
 	}
-	if _, err := s.ExportCookies(); err == nil {
-		t.Fatal("ExportCookies on a closed session must fail")
-	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("second Close must be a no-op, got %v", err)
 	}
@@ -134,15 +133,15 @@ func TestAddProfileStartRefusesEmptyOwner(t *testing.T) {
 	}
 }
 
-// TestAddProfileStartUsesTempProfile pins the 9router sign-in browser:
-// even with browser.profile_dir configured, the live sign-in browser
-// launches on a throwaway temp profile (no user-data-dir, nothing kept),
-// so CheckSignedIn can only fire on a genuinely fresh sign-in the user
-// performs in that browser — never on stale cookies read back from a
-// shared persistent profile.
-func TestAddProfileStartUsesTempProfile(t *testing.T) {
+// TestAddProfileStartUsesPersistentProfile pins the sign-in browser:
+// it launches ON the owner's persistent profile
+// (<ProfileDir>/<owner>/, keepUserData), so the sign-in the user
+// performs IS the profile — nothing is exported, and the profile is
+// kept when the browser closes.
+func TestAddProfileStartUsesPersistentProfile(t *testing.T) {
+	root := t.TempDir()
 	mgr := NewManager(
-		BrowserConfig{PerSession: true, ProfileDir: t.TempDir()},
+		BrowserConfig{PerSession: true, ProfileDir: root},
 		MediaOptions{},
 		MeetOptions{GuestName: "T"},
 		dummyLogger{},
@@ -156,10 +155,17 @@ func TestAddProfileStartUsesTempProfile(t *testing.T) {
 	if !errors.Is(err, ErrAddProfileNoProfile) {
 		t.Fatalf("err = %v, want it to wrap ErrAddProfileNoProfile", err)
 	}
-	if got.userData != "" {
-		t.Fatalf("add-profile launch userData = %q, want empty (throwaway temp profile)", got.userData)
+	want := filepath.Join(root, "5094837833")
+	if got.userData != want {
+		t.Fatalf("add-profile launch userData = %q, want the persistent profile %q", got.userData, want)
 	}
-	if got.keepUserData {
-		t.Fatal("add-profile launch must not mark any profile kept")
+	if !got.keepUserData {
+		t.Fatal("add-profile launch must mark the profile kept (keepUserData)")
 	}
+	// The failed launch must release the profile lock: a retry for the
+	// same owner must not report the profile busy.
+	if !mgr.registerAddProfile("5094837833") {
+		t.Fatal("a failed StartAddProfile must release the profile lock")
+	}
+	mgr.unregisterAddProfile("5094837833")
 }

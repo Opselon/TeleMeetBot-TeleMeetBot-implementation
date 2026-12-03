@@ -27,12 +27,13 @@ type launchOptions struct {
 	browser  BrowserConfig
 	meet     MeetOptions
 	userData string
-	// keepUserData keeps userData on close instead of deleting it. It is
-	// RETIRED: it used to be set only for a persistent per-user profile,
-	// and persistent profiles are gone — every session launches on a
-	// throwaway temp profile that is always deleted on close. The field
-	// stays so launchBrowser's close path keeps compiling; nothing sets
-	// it any more.
+	// keepUserData keeps userData on close instead of deleting it. It
+	// is ALWAYS true for session and sign-in launches now: userData is
+	// the owner's persistent profile, and deleting it would destroy
+	// the Google sign-in the user performed once. launchBrowser only
+	// deletes a user-data-dir when this is false, which no caller
+	// sets any more — the delete branch stays as a guard, never as a
+	// live path.
 	keepUserData bool
 	// forMeet marks a real meeting session. Such a launch never runs without
 	// a GL context (see gpuMode): Meet needs WebGL to publish presentation
@@ -336,11 +337,10 @@ func launchBrowser(opts launchOptions, log Logger) (*rod.Browser, func(), error)
 			}
 			l.Kill()
 			// A persistent profile is the user's own browser state: never
-			// wipe it. Before this guard the close deleted EVERY
-			// user-data-dir, including <profile_dir>/<owner>/, so the
-			// "persistent profile" never survived a session and the sign-in
-			// only worked because the jar was re-injected fresh at every
-			// launch. A throwaway temp profile is still deleted.
+			// wipe it. keepUserData is true for every launch now (the
+			// profile IS the sign-in), so this branch never fires for a
+			// real launch — it stays only as a guard against a future
+			// caller passing a throwaway dir without setting the flag.
 			if dir != "" && !opts.keepUserData {
 				_ = os.RemoveAll(dir)
 			}

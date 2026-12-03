@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
@@ -20,8 +19,8 @@ func (b *Bot) showAccount(chatID, userID int64, msgID int) {
 		b.log.Debugf("[PIPELINE:googleauth] generate authURL for user %d: %v", userID, err)
 	}
 
-	text := accountText(sum)
-	kb := accountKB(sum, authURL)
+	text := accountText(sum, b.hasGoogleProfile(userID))
+	kb := accountKB(sum, authURL, b.hasGoogleProfile(userID))
 	if msgID > 0 {
 		_ = b.api.Edit(chatID, msgID, text, kb)
 	} else {
@@ -37,50 +36,43 @@ func (b *Bot) hasGoogleAccount(userID int64) bool {
 	return b.gauth.Summary(userID).Connected
 }
 
-// hasSignedInCookies reports whether userID has a stored Google cookie jar.
-// Only this — never OAuth — signs the Meet tab in.
-func (b *Bot) hasSignedInCookies(userID int64) bool {
-	if b.gauth == nil {
+// hasGoogleProfile reports whether userID has a persistent Chromium
+// profile on disk — i.e. he signed in once via the /account live link.
+// Only this — never OAuth — signs the Meet tab in: sessions launch on
+// that profile, and the engine verifies it against Google before
+// joining. A nil engine means "no profile" (the bot cannot launch
+// sessions at all in that state).
+func (b *Bot) hasGoogleProfile(userID int64) bool {
+	if b.eng == nil {
 		return false
 	}
-	return b.gauth.CookiesSummary(userID).Stored
+	return b.eng.HasPersistentProfile(fmt.Sprintf("%d", userID))
 }
 
-// googleCookiesFor loads the stored jar for a launch as a cookie string
-// ("name=value; name=value", the 9router form). It returns ("", false,
-// nil) when nothing is stored — the launch proceeds as a guest — and
-// ("", true, err) when a jar IS stored but cannot be used (expired,
-// incomplete, unreadable): the launch must then fail honestly instead
-// of silently joining as a guest. The stored check goes through
-// LoadCookies (not the redacted summary) so a corrupt jar file reads
-// as "stored but broken", never as "nothing stored".
-func (b *Bot) googleCookiesFor(userID int64) (string, bool, error) {
-	if b.gauth == nil {
-		return "", false, nil
+// handleAccountRemoveProfile wipes the user's persistent Chromium
+// profile (the explicit /account "remove profile" action) and, in the
+// same action, the legacy encrypted cookie jar if one is still on disk
+// from the retired cookie-replay architecture. Nothing else is deleted:
+// the OAuth profile stays (Disconnect Account is the separate action
+// for it). A running session or a live sign-in browser refuses the
+// removal — stop it first.
+func (b *Bot) handleAccountRemoveProfile(chatID, userID int64, msgID int) {
+	if b.eng == nil {
+		b.sendText(chatID, "🔴 Profile removal is unavailable on this installation.", mainMenuKB())
+		return
 	}
-	stored, err := b.gauth.LoadCookies(userID)
-	if err != nil {
-		return "", true, err
+	if err := b.eng.RemovePersistentProfile(fmt.Sprintf("%d", userID)); err != nil {
+		b.log.Warnf("[PIPELINE:googleauth] user %d: remove profile failed: %v", userID, err)
+		b.sendText(chatID, "❌ "+esc(err.Error()), mainMenuKB())
+		return
 	}
-	if len(stored) == 0 {
-		return "", false, nil
+	if b.gauth != nil {
+		if err := b.gauth.DeleteLegacyCookies(userID); err != nil && b.log != nil {
+			b.log.Warnf("[PIPELINE:googleauth] user %d: legacy cookie jar cleanup failed: %v", userID, err)
+		}
 	}
-	s, err := b.gauth.LoadCookieString(userID)
-	if err != nil {
-		return "", true, err
-	}
-	return s, true, nil
-}
-
-// cookieStringCount counts the "name=value" pairs in a cookie string,
-// for log lines only (the string's byte length says nothing about how
-// many cookies it holds).
-func cookieStringCount(s string) int {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0
-	}
-	return strings.Count(s, ";") + 1
+	b.sendText(chatID, "🗑️ <b>Google profile removed.</b>\n\nThe server's browser profile for your Google account is deleted. The next session cannot join signed in until you add the profile again via /account (🔗 Add Google profile, live link).", mainMenuKB())
+	b.showAccount(chatID, userID, msgID)
 }
 
 // handleAccountDisconnect revokes and deletes the stored Google OAuth profile for userID.
@@ -99,8 +91,8 @@ func (b *Bot) handleAccountDisconnect(chatID, userID int64, msgID int) {
 // when one exists (returning it alongside a non-nil error), so a link
 // is only an error when none could be produced at all.
 func (b *Bot) handleAccountAddProfile(chatID, userID int64, msgID int) {
-	if b.gauth == nil || b.addProfileLink == nil {
-		b.sendText(chatID, "🔴 The live add-profile link is unavailable on this installation. Use 🍪 Import Google cookies in /account instead.", mainMenuKB())
+	if b.addProfileLink == nil {
+		b.sendText(chatID, "🔴 The live add-profile link is unavailable on this installation.", mainMenuKB())
 		return
 	}
 	link, expires, err := b.addProfileLink(userID)
@@ -130,16 +122,18 @@ func (b *Bot) handleAccountAddProfile(chatID, userID int64, msgID int) {
 }
 
 // NotifyAddProfile tells the user his live add-profile sign-in
-// succeeded and the profile is stored.
-func (b *Bot) NotifyAddProfile(userID int64, name, email string, cookieCount int) {
+// succeeded and the profile is stored. The profile directory on the
+// server IS the sign-in now: nothing was exported or stored besides
+// it, and the next session launches on it.
+func (b *Bot) NotifyAddProfile(userID int64, name, email string) {
 	displayName := name
 	if displayName == "" {
 		displayName = email
 	}
 	text := fmt.Sprintf("✅ <b>Google profile added</b>\n\n"+
 		"Signed in as: <b>%s</b> (<code>%s</code>)\n\n"+
-		"The bot stored %d Google session cookies (encrypted). The next session joins Meet signed in with this profile. If Google rejects them or they expire, the session will fail honestly and ask you to add the profile again — it never silently falls back to guest.",
-		esc(displayName), esc(email), cookieCount)
+		"The sign-in is kept in your browser profile on the server. The next session opens that profile and joins Meet signed in as you. If Google rejects it or signs it out, the session will fail honestly and ask you to add the profile again — it never silently falls back to guest.",
+		esc(displayName), esc(email))
 	b.sendText(userID, text, mainMenuKB())
 }
 
@@ -157,7 +151,7 @@ func (b *Bot) NotifyGoogleConnected(userID int64, email, name string) {
 	text := fmt.Sprintf("🎉 <b>Google Account Connected!</b>\n\n"+
 		"Signed in as: <b>%s</b> (<code>%s</code>)\n\n"+
 		"Your verified Google identity is now securely linked to your Telegram account. The bot will join meetings with this display name.\n\n"+
-		"⚠️ OAuth alone does not sign the bot into Meet — it still joins as a guest. To join signed in, add your Google profile with the live link in /account (🔗 Add Google profile), or import your Google cookies there (🍪 Import Google cookies).",
+		"⚠️ OAuth alone does not sign the bot into Meet — sessions join signed in only from your browser profile. To join signed in, add your Google profile with the live link in /account (🔗 Add Google profile).",
 		esc(displayName), esc(email))
 
 	// Send to user's chat ID (for private bots, chatID == userID)

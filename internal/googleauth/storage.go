@@ -90,13 +90,35 @@ func (m *Manager) DeleteProfile(userID int64) error {
 	dir := filepath.Dir(path)
 	_ = os.Remove(path)
 	_ = os.Remove(filepath.Join(dir, "cookies.json"))
-	// Disconnecting also drops the imported Google session cookies: a
-	// signed-in join must not survive the account being removed.
-	_ = os.Remove(m.cookiesPath(userID))
+	// Disconnecting removes the OAuth profile only. It does NOT touch
+	// the persistent Chromium profile (that is a separate sign-in,
+	// removed only by the explicit /account "remove profile" action)
+	// nor the legacy cookie jar (removed by that same action via
+	// DeleteLegacyCookies).
 	_ = os.Remove(dir)
 
 	if m.log != nil {
 		m.log.Infof("[PIPELINE:googleauth] user %d: deleted Google profile", userID)
+	}
+	return nil
+}
+
+// DeleteLegacyCookies removes the superseded encrypted cookie jar
+// (google_cookies.json) for userID, if one is on disk. The jar is
+// dead: nothing reads, seeds from, or writes it any more — sessions
+// sign in from the persistent Chromium profile. This exists only so
+// the explicit /account "remove profile" action can clear the jar
+// alongside the profile dir in one user action. It never decrypts or
+// reads the file, only removes it; a missing file is a success.
+func (m *Manager) DeleteLegacyCookies(userID int64) error {
+	if userID <= 0 {
+		return errors.New("invalid user id")
+	}
+	path := filepath.Join(m.baseDir, strconv.FormatInt(userID, 10), "google_cookies.json")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove legacy cookie jar: %w", err)
 	}
 	return nil
 }
@@ -108,14 +130,6 @@ func (m *Manager) Summary(userID int64) AccountSummary {
 		UserID:       userID,
 		OAuthEnabled: m.cfg.ClientID != "",
 	}
-
-	// Cookie status is independent of OAuth: OAuth alone never signs the
-	// Meet tab in, only an imported cookie jar does — and a user can have
-	// cookies stored with no OAuth profile at all.
-	cs := m.CookiesSummary(userID)
-	sum.CookiesStored = cs.Stored
-	sum.CookieCount = cs.Count
-	sum.CookieEarliestExpiry = cs.EarliestExpiry
 
 	prof, err := m.GetProfile(userID)
 	if err != nil || prof == nil || prof.GoogleSub == "" {

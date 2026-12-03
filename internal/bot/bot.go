@@ -58,6 +58,13 @@ type Engine interface {
 	Active() []*engine.Session
 	List() []*engine.Session
 	Events() <-chan engine.Event
+	// HasPersistentProfile reports whether the owner (sanitised Telegram
+	// user id) has a persistent Chromium profile directory on disk.
+	HasPersistentProfile(owner string) bool
+	// RemovePersistentProfile wipes the owner's persistent Chromium
+	// profile directory. It refuses while a session or a live sign-in
+	// browser holds the profile.
+	RemovePersistentProfile(owner string) error
 	// MediaManager returns the Download & Stream manager, or nil when the
 	// feature is disabled. The bot uses it to register Telegram-ingested
 	// files so they follow the same directory, TTL and cleanup as downloads.
@@ -116,7 +123,9 @@ type Bot struct {
 	// preferences stay in the legacy JSON state file: the bot falls back to
 	// the old accessor methods so an upgrade never loses the feature.
 	set Settings
-	// gauth manages per-user Google Account profile cookies.
+	// gauth manages the per-user Google OAuth profile (display name
+	// only — it never signs the Meet tab in; the persistent Chromium
+	// profile does that).
 	gauth *googleauth.Manager
 	// addProfileLink generates a one-time live add-profile link for a
 	// user (web.AddProfileService.CreateLink). Nil means the feature is
@@ -154,7 +163,7 @@ func WithGoogleAuth(gauth *googleauth.Manager) Option {
 
 // WithAddProfileLink attaches the one-time live add-profile link
 // generator (web.AddProfileService.CreateLink). Without it the /account
-// card shows only the manual cookie-import fallback.
+// card cannot offer the live sign-in link at all.
 func WithAddProfileLink(create func(userID int64) (string, time.Time, error)) Option {
 	return func(b *Bot) { b.addProfileLink = create }
 }

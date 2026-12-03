@@ -1,17 +1,22 @@
 // Live "add profile" sign-in (see internal/web/addprofile.go for the HTTP
 // side). The user opens a one-time link, sees this server's Chromium live,
 // and signs into Google himself inside that browser. The browser runs on
-// a THROWAWAY TEMP profile — never on a persistent per-user profile —
-// so CheckSignedIn can only fire on a genuinely fresh sign-in: the
-// persistent-profile design is what made every re-add a no-op (the
-// sign-in browser read the stale seeded cookies back from the shared
-// profile and exported them as a fresh sign-in, in ~1.3s with zero
-// input). The user must actually type his email + password (and 2FA if
-// prompted); a browser that opens already "signed in" is impossible now.
-// On success the live session cookies are exported as a cookie STRING
-// (the 9router form) for the googleauth store. The Meet tab then joins
-// signed in by injecting that string fresh into its own temp browser
-// context (the existing googleCookiesFor path).
+// the owner's PERSISTENT profile (<ProfileDir>/<owner>/): the sign-in
+// the user performs IS the profile — on success the browser simply
+// closes and the profile dir is kept, and every later session launches
+// on that same directory. Nothing is exported: cookie replay into a
+// fresh profile does not hold a Google session (live proof 2026-12-03),
+// so there is no cookie string, no jar write, and no seeding anywhere
+// in this flow.
+//
+// If the profile is already signed in when the link opens,
+// CheckSignedIn fires immediately and the flow completes: that is a
+// genuine earlier sign-in in this same profile, not a stale replay —
+// nothing is seeded into the browser, so there is no export that can
+// fake it. (The old re-add trap was a seeded jar being read back and
+// exported as a "fresh" sign-in; with no seeding, the trap cannot
+// occur.) The user signs in for real the first time: he must type his
+// email + password (and 2FA if prompted) himself.
 //
 // Nothing here ever reads, logs or stores a password or a cookie value:
 // CheckSignedIn looks only at cookie NAMES and expiry, identity comes
@@ -28,7 +33,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Opselon/TeleMeetBot/internal/googleauth"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/input"
 	"github.com/go-rod/rod/lib/proto"
@@ -63,26 +67,29 @@ type AddProfileIdentity struct {
 }
 
 // AddProfileSession is one live sign-in browser: a dedicated Chromium on
-// a throwaway temp profile with a single accounts.google.com tab. All
-// methods are safe for concurrent use from HTTP handlers; Close is
+// the owner's persistent profile with a single accounts.google.com tab.
+// All methods are safe for concurrent use from HTTP handlers; Close is
 // idempotent and must be called when the flow ends for any reason
-// (success, expiry, abort) so no browser outlives its link.
+// (success, expiry, abort) so no browser outlives its link — and so the
+// profile lock it holds is released.
 type AddProfileSession struct {
 	mu      sync.Mutex
 	browser *rod.Browser
 	release func()
 	page    *rod.Page
-	// profileDir is the resolved user-data-dir (always "" now: the launch
-	// uses a throwaway temp profile, so there is no persistent directory
-	// to report).
+	// profileDir is the persistent user-data-dir this session signs
+	// into (<ProfileDir>/<owner>/). It is kept on Close: the sign-in
+	// lives in it.
 	profileDir string
-	closed     bool
+	// mgr + owner release the profile lock in Close. Nil in tests
+	// that build the struct directly (Close then just closes).
+	mgr    *Manager
+	owner  string
+	closed bool
 }
 
-// ProfileDir reports the Chromium user-data-dir this session signed into.
-// Always empty now: the sign-in runs on a throwaway temp profile, and
-// the sign-in persists via the exported cookie string, not via the
-// profile directory.
+// ProfileDir reports the Chromium user-data-dir this session signed into:
+// the owner's persistent profile directory.
 func (s *AddProfileSession) ProfileDir() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -90,39 +97,46 @@ func (s *AddProfileSession) ProfileDir() string {
 }
 
 // StartAddProfile launches the live sign-in browser for owner (the
-// Telegram user id). The browser runs on a throwaway temp profile —
-// never on a persistent profile — so the sign-in it detects is a
-// genuinely fresh one. The caller owns the session and must Close it.
+// Telegram user id) on the owner's persistent profile. The caller owns
+// the session and must Close it.
 func (m *Manager) StartAddProfile(ctx context.Context, owner string) (*AddProfileSession, error) {
 	clean := m.cleanProfileOwner(owner)
 	if clean == "" {
 		return nil, errors.New("add-profile: empty owner")
 	}
-	// A running session owns this user's jar: refuse rather than
-	// replacing the stored profile under a live session.
+	// A running session owns this user's profile: Chromium locks the
+	// dir, so opening it a second time cannot work — refuse honestly
+	// and ask him to stop the session first.
 	for _, s := range m.Active() {
 		if s.owner == clean {
 			return nil, ErrAddProfileBusy
 		}
 	}
-	opts := launchOptions{browser: m.browserCfg, meet: m.meetCfg, forMeet: false}
+	// Mirror rule: a second sign-in browser for the same owner is
+	// refused too (one live link per user is enforced by the web
+	// service as well; this is the engine's own lock).
+	if !m.registerAddProfile(clean) {
+		return nil, ErrAddProfileBusy
+	}
+	profileDir := m.PersistentProfileDir(clean)
+	if profileDir == "" {
+		m.unregisterAddProfile(clean)
+		return nil, fmt.Errorf("%w: persistent profiles are disabled (browser.profile_dir)", ErrAddProfileNoProfile)
+	}
+	opts := launchOptions{browser: m.browserCfg, meet: m.meetCfg, forMeet: false, userData: profileDir, keepUserData: true}
 	m.applyMediaEgress(&opts)
-	// No persistent profile: opts.userData stays empty, so the launch
-	// falls back to a throwaway temp profile (launchBrowser deletes it
-	// on close). CheckSignedIn can only fire on a fresh sign-in the
-	// user actually performs in this browser.
-	profileDir := opts.userData
 
 	b, release, err := m.launch(opts)
 	if err != nil {
+		m.unregisterAddProfile(clean)
 		return nil, fmt.Errorf("%w: %w", ErrAddProfileNoProfile, err)
 	}
-	sess := &AddProfileSession{browser: b, release: release, profileDir: profileDir}
+	sess := &AddProfileSession{browser: b, release: release, profileDir: profileDir, mgr: m, owner: clean}
 	if err := sess.open(ctx); err != nil {
-		release()
+		sess.Close()
 		return nil, err
 	}
-	m.log.Infof("[PIPELINE:addprofile] sign-in browser started for owner %q (profile_dir set: %t)", clean, profileDir != "")
+	m.log.Infof("[PIPELINE:addprofile] sign-in browser started for owner %q on persistent profile %s", clean, profileDir)
 	return sess, nil
 }
 
@@ -320,70 +334,12 @@ func (s *AddProfileSession) readIdentityLocked() (name, email string) {
 	return name, email
 }
 
-// ExportCookies renders the live Google session cookies as a cookie
-// STRING ("name=value; name=value", the 9router form) — the session set
-// only — so the caller can store them with the existing encrypted jar.
-// Only .google.com / .meet.google.com cookies are exported; cookie
-// VALUES travel in the returned bytes (that is the point: the jar needs
-// them) and must be stored encrypted by the caller, never logged.
-func (s *AddProfileSession) ExportCookies() ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.page == nil {
-		return nil, errors.New("add-profile: browser closed")
-	}
-	cookies, err := s.page.Cookies([]string{"https://accounts.google.com", "https://google.com"})
-	if err != nil {
-		return nil, fmt.Errorf("read Google cookies: %w", err)
-	}
-	if !addProfileCookiesSignedIn(cookies, time.Now()) {
-		return nil, errors.New("add-profile: not signed in yet — no session cookies to export")
-	}
-	var stored googleauth.StoredCookies
-	for _, c := range cookies {
-		if c == nil || strings.TrimSpace(c.Name) == "" || c.Value == "" {
-			continue
-		}
-		domain := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(c.Domain, ".")))
-		if domain != "google.com" && domain != "meet.google.com" && domain != "accounts.google.com" {
-			continue
-		}
-		if strings.ContainsAny(c.Value, ";\r\n") || strings.ContainsAny(c.Name, ";\r\n") {
-			continue
-		}
-		sc := googleauth.StoredCookie{
-			Name: c.Name, Value: c.Value,
-			Domain: "." + domain, Path: firstNonEmptyPath(c.Path),
-			Secure: c.Secure, HTTPOnly: c.HTTPOnly,
-		}
-		// Chrome reports a session cookie as Expires == -1: only a
-		// positive expiry is a real expiry. Storing -1 as 1969-12-31
-		// would make ValidateGoogleCookies drop the cookie as expired
-		// on the next load, so a session cookie keeps a zero ExpiresAt.
-		if c.Expires > 0 {
-			sc.ExpiresAt = time.Unix(int64(c.Expires), 0).UTC()
-		}
-		stored = append(stored, sc)
-	}
-	str := stored.SessionCookies().CookieString()
-	if str == "" {
-		return nil, errors.New("add-profile: not signed in yet — no session cookies to export")
-	}
-	return []byte(str), nil
-}
-
-func firstNonEmptyPath(p string) string {
-	if strings.TrimSpace(p) == "" {
-		return "/"
-	}
-	return p
-}
-
 // Close destroys the live browser: the tab and the Chromium process.
 // Idempotent; safe to call from the expiry sweeper and the HTTP
-// handlers alike. The throwaway temp profile is deleted with the
-// browser — nothing about the sign-in persists in it; the exported
-// cookie string in the jar is the only thing that survives.
+// handlers alike. The persistent profile is KEPT — closing the browser
+// is what commits the sign-in to disk; deleting the dir would destroy
+// it. Close also releases the profile lock so a later session (or a
+// fresh sign-in link) can open the profile.
 func (s *AddProfileSession) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -397,6 +353,9 @@ func (s *AddProfileSession) Close() error {
 	}
 	if s.release != nil {
 		s.release()
+	}
+	if s.mgr != nil && s.owner != "" {
+		s.mgr.unregisterAddProfile(s.owner)
 	}
 	return nil
 }

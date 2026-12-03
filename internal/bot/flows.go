@@ -50,9 +50,6 @@ const (
 	stepGuestName
 	// stepProxyCustom waits for a typed proxy URL (Settings -> Egress).
 	stepProxyCustom
-	// stepCookieImport waits for a cookies.txt export (document or pasted
-	// text) in /account -> Import Google cookies.
-	stepCookieImport
 )
 
 // flowTimeout drops half-finished wizards after inactivity.
@@ -236,16 +233,7 @@ func (b *Bot) handleMessage(m *tgbotapi.Message) {
 		return
 	}
 
-	// Free text or documents belong to the cookie flow when active.
 	f := b.getFlow(userID)
-
-	// A cookies.txt attachment during cookie import is a credential, not
-	// media: it must never reach the ingestion path (which would stage it
-	// as a playable file).
-	if f != nil && f.step == stepCookieImport && m.Document != nil {
-		b.handleCookieDocument(chatID, userID, m)
-		return
-	}
 
 	// Forwarded media (audio/video/document/voice) arrives through the ingestion path.
 	if tgHasMedia(m) {
@@ -308,9 +296,6 @@ func (b *Bot) handleMessage(m *tgbotapi.Message) {
 	if b.tryManageInput(chatID, userID, f, text) {
 		return
 	}
-	if b.tryCookieImportInput(chatID, userID, f, text) {
-		return
-	}
 	b.stepInput(chatID, userID, f, text)
 }
 
@@ -355,7 +340,7 @@ func (b *Bot) stepInput(chatID, userID int64, f *flow, text string) {
 			}
 			f.mediaKind = string(kind)
 			guestName, _ := b.effectiveGuestName(userID)
-			b.sendText(chatID, confirmText(f.meet, f.media, kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID), b.hasSignedInCookies(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID), b.hasSignedInCookies(userID)))
+			b.sendText(chatID, confirmText(f.meet, f.media, kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID), b.hasGoogleProfile(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID), b.hasGoogleProfile(userID)))
 			return
 		}
 		f.step = stepMedia
@@ -404,7 +389,7 @@ func (b *Bot) applyWizardMedia(chatID, userID int64, f *flow, target engine.Medi
 	u := b.userSettings(userID)
 	userLang := u.AudioLang
 	guestName, _ := b.effectiveGuestName(userID)
-	b.sendText(chatID, confirmText(f.meet, f.media, target.Kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID), b.hasSignedInCookies(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID), b.hasSignedInCookies(userID)))
+	b.sendText(chatID, confirmText(f.meet, f.media, target.Kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID), b.hasGoogleProfile(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID), b.hasGoogleProfile(userID)))
 }
 
 // applyQueueAdd consumes the queue-add flow: every link in the message is
@@ -552,7 +537,7 @@ func (b *Bot) startFlow(chatID, userID int64, args string) {
 		u := b.userSettings(userID)
 		userLang := u.AudioLang
 		guestName, _ := b.effectiveGuestName(userID)
-		b.sendText(chatID, confirmText(f.meet, f.media, target.Kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID), b.hasSignedInCookies(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID), b.hasSignedInCookies(userID)))
+		b.sendText(chatID, confirmText(f.meet, f.media, target.Kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID), b.hasGoogleProfile(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID), b.hasGoogleProfile(userID)))
 		return
 	}
 	b.setFlow(userID, f)
@@ -633,16 +618,17 @@ func (b *Bot) launch(chatID, userID int64) {
 		req.GuestName = guestName
 		b.log.Infof("[PIPELINE:workflow] guest name from %s for user=%d", source, userID)
 	}
-	// Signed-in join: attach the stored Google cookies. When a jar is
-	// stored but unusable (expired/incomplete), refuse the launch here
-	// instead of starting a session that would join as a guest.
-	if cookies, stored, err := b.googleCookiesFor(userID); err != nil {
-		b.log.Warnf("[PIPELINE:googleauth] launch refused for user=%d: stored Google cookies unusable: %v", userID, err)
-		b.sendText(chatID, "❌ "+esc(err.Error()), mainMenuKB())
+	// Signed-in join, pre-checked: a session launches on the user's
+	// persistent Chromium profile, and there is no guest fallback. When
+	// no profile is stored, refuse the launch here — with the action
+	// (add it via /account) — instead of starting a session the engine
+	// would fail in openMeet. The engine re-checks (profile lock, the
+	// myaccount sign-in verify) and fails honestly if the profile is
+	// not signed in.
+	if !b.hasGoogleProfile(userID) {
+		b.log.Warnf("[PIPELINE:googleauth] launch refused for user=%d: no Google profile stored", userID)
+		b.sendText(chatID, "❌ <b>No Google profile stored.</b>\n\nAdd it first in /account (🔗 Add Google profile, live link) and sign in once — sessions join signed in from that profile and cannot join as guests.", mainMenuKB())
 		return
-	} else if stored {
-		req.GoogleCookies = cookies
-		b.log.Infof("[PIPELINE:googleauth] launching session with %d stored Google cookies for user=%d", cookieStringCount(cookies), userID)
 	}
 	sess, err := b.eng.Start(context.Background(), req)
 	if err != nil {
@@ -768,14 +754,10 @@ func (b *Bot) handleCallback(ctx context.Context, q *tgbotapi.CallbackQuery) {
 		b.log.Infof("[PIPELINE:bot] action: add google profile (live link) by user=%d chat=%d", userID, chatID)
 		_ = b.api.AnswerCallback(q.ID, "")
 		b.handleAccountAddProfile(chatID, userID, msgID)
-	case data == cbAccountCookiesImport:
-		b.log.Infof("[PIPELINE:bot] action: import google cookies by user=%d chat=%d", userID, chatID)
-		_ = b.api.AnswerCallback(q.ID, "")
-		b.startCookieImport(chatID, userID, msgID)
-	case data == cbAccountCookiesDelete:
-		b.log.Infof("[PIPELINE:bot] action: delete google cookies by user=%d chat=%d", userID, chatID)
-		_ = b.api.AnswerCallback(q.ID, "Google cookies deleted")
-		b.handleAccountCookiesDelete(chatID, userID, msgID)
+	case data == cbAccountRemoveProfile:
+		b.log.Infof("[PIPELINE:bot] action: remove google profile by user=%d chat=%d", userID, chatID)
+		_ = b.api.AnswerCallback(q.ID, "Google profile removed")
+		b.handleAccountRemoveProfile(chatID, userID, msgID)
 	case data == cbAccountHelp:
 		b.log.Infof("[PIPELINE:bot] action: account help by user=%d chat=%d", userID, chatID)
 		_ = b.api.AnswerCallback(q.ID, "")

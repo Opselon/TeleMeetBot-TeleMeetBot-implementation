@@ -53,9 +53,9 @@ const meetClassifyFn = `() => {
       return false;
     } catch (e) { return false; }
   };
-  // A visible button whose label is exactly "Continue as guest" — the
-  // guest entry point of Google's sign-in dialog. Shared by the classifier
-  // (signin-dialog stage) and the click helper on the Go side.
+  // A visible button whose label is exactly "Continue as guest" — a
+  // detection signal for Google's sign-in dialog only. The bot never
+  // clicks it: sessions join signed in, never as a guest.
   const hasGuestButton = () => {
     try {
       for (const el of document.querySelectorAll('button, [role=button], div[role=button]')) {
@@ -103,8 +103,8 @@ const meetClassifyFn = `() => {
   }
   // Google's sign-in dialog ("To join this meeting, sign in to the email
   // account where you received the invite", with "Continue as guest" /
-  // "Sign in with Google") — served to signed-out guests BEFORE the prejoin
-  // screen, and sometimes as a modal OVER it. It is checked BEFORE prejoin:
+  // "Sign in with Google") — served BEFORE the prejoin screen, and
+  // sometimes as a modal OVER it. It is checked BEFORE prejoin:
   // the prejoin screen is visible behind the modal, so the prejoin branch
   // would match first and the bot would fill the name and click Join now
   // behind the modal — Google ignores that click because no guest identity
@@ -327,9 +327,9 @@ func blockedFatalPhrase(detail string) string {
 //   - "host-not-started": Google's own wording says the meeting hasn't
 //     started / the host hasn't joined. Only this kind may be reported as
 //     "waiting for the host to start it".
-//   - "guest-refused": Google demands a sign-in or a permission the guest
-//     flow cannot supply. Waiting for the host cannot clear this; the join
-//     fails fast with the honest reason.
+//   - "signin-refused": Google demands a sign-in or a permission the
+//     stored profile cannot supply. Waiting for the host cannot clear
+//     this; the join fails fast with the honest reason.
 //   - "host-gated": the classic "no one can join a meeting unless invited
 //     or admitted by the host" page. It clears once the host is in the call
 //     (session s-1013c696 waited it out), so the loop waits — but the card
@@ -363,7 +363,7 @@ func blockedEntryKind(detail string) string {
 		"needs an invitation",
 	} {
 		if strings.Contains(d, phrase) {
-			return "guest-refused"
+			return "signin-refused"
 		}
 	}
 	return "host-gated"
@@ -375,12 +375,12 @@ func blockedEntryKind(detail string) string {
 // lookup URL, both entry points of the meeting). A bounce to Meet's home
 // screen (root path, "/") is NOT a gate — Meet bounces an unstarted meeting
 // back home after ~60s, and the home screen says "Sign in", but the meeting
-// may start minutes later, so the guest flow must re-enter instead of
+// may start minutes later, so the signed-in flow must re-enter instead of
 // failing. The check is deliberately path-based, not code-shaped: a lookup
 // URL's id can itself look like a meeting code, so matching the code shape
 // would misread the bounce as a gate. When the tab cannot be read, the
-// answer is "not a gate": when in doubt the bot keeps trying as a guest
-// rather than declaring a Google account required.
+// answer is "not a gate": when in doubt the bot keeps trying with the
+// signed-in profile rather than declaring the profile rejected.
 func (s *Session) meetSignInGate() bool {
 	meet := s.meetTab()
 	if meet == nil {
@@ -606,47 +606,6 @@ func (s *Session) clickGotIt() bool {
 	return false
 }
 
-// clickContinueAsGuest clicks "Continue as guest" on Google's sign-in
-// dialog (see the signin-dialog stage in meetClassifyFn). It returns false
-// when no such button is visible — the dialog may still be rendering, or
-// the classifier matched its body text while the button lives where
-// querySelectorAll cannot see it — so the caller retries on a bounded
-// budget and then fails fast instead of clicking Join behind the dialog.
-// Never fill the guest name or click Join while the dialog is present:
-// Google ignores a Join click made before guest identity is established.
-func (s *Session) clickContinueAsGuest() bool {
-	meet := s.meetTab()
-	if meet == nil {
-		return false
-	}
-	res, err := meet.Timeout(4 * time.Second).Eval(`() => {
-  const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
-  const els = Array.from(document.querySelectorAll('button, [role=button], div[role=button]'));
-  for (const el of els) {
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-    const label = norm(el.getAttribute('aria-label') || "");
-    const text = norm(el.innerText || el.textContent || "");
-    if (label !== "continue as guest" && text !== "continue as guest" &&
-        !label.startsWith("continue as guest") && !text.startsWith("continue as guest")) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) continue;
-    try { el.scrollIntoView({block: 'center'}); } catch (e) {}
-    el.click();
-    return "continue as guest";
-  }
-  return "";
-}`)
-	if err != nil {
-		s.log.Warnf("[PIPELINE:meet] session %s: clickContinueAsGuest eval error: %v", s.ID, err)
-		return false
-	}
-	if clicked := strings.TrimSpace(res.Value.Str()) != ""; clicked {
-		s.log.Infof("[PIPELINE:meet] session %s: clickContinueAsGuest clicked \"Continue as guest\"", s.ID)
-		return true
-	}
-	return false
-}
-
 // clickSignInWithGoogle clicks "Sign in with Google" on Google's sign-in
 // dialog (the sibling of "Continue as guest"). It is the ONLY correct
 // move when a Google cookie jar is stored: the dialog appears precisely
@@ -691,14 +650,12 @@ func (s *Session) clickSignInWithGoogle() bool {
 }
 
 // signinDialogAction chooses which button answers Google's sign-in
-// dialog: "signin-google" when a Google cookie jar is stored (the
-// dialog wants an identity, and the stored session is the one to offer),
-// "guest" when the bot has no stored identity at all.
+// dialog. Every session joins signed in on the owner's persistent
+// profile, so the answer is always "signin-google": the dialog wants
+// the profile's identity, never a guest entry. There is no guest
+// branch any more.
 func (s *Session) signinDialogAction() string {
-	if len(s.googleCookies) > 0 {
-		return "signin-google"
-	}
-	return "guest"
+	return "signin-google"
 }
 
 // joinNowEnabled reports whether the prejoin screen currently offers a

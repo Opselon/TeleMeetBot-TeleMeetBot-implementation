@@ -384,22 +384,10 @@ func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 	}
 
 	eng := engine.NewManager(bCfg, mCfg, meetCfg, log)
-	defer eng.ShutdownWarm()
-	// Optional warm-up: pre-launch one idle Chromium so the first session
-	// skips the cold start. Failures are non-fatal (sessions just launch
-	// cold). It respects limits.max_sessions: the warm slot is one process.
-	if bCfg.WarmUp && browserErr == nil {
-		go func() {
-			if err := eng.WarmUp(); err != nil {
-				log.Warnf("browser warm-up failed (sessions will start cold): %v", err)
-			}
-		}()
-		// Keep-warm: the first session consumes the warm slot; this loop
-		// refills it whenever the engine is idle again, so EVERY session
-		// skips the cold start, not just the first. Failures retry on the
-		// next tick and never take the bot down.
-		go eng.KeepWarm(ctx, time.Minute)
-	}
+	// No warm-up any more: sessions launch on the owner's persistent
+	// profile, and a pre-warmed browser was launched without any user's
+	// profile, so no session could ever take it. browser.warm_up is
+	// parsed but ignored (retired).
 
 	// Memory watchdog: the Go heap is bounded by GOMEMLIMIT, but a stalled
 	// GC phase (browser JSON payloads, log fan-out) can creep toward it.
@@ -450,29 +438,20 @@ func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 
 	// Live add-profile link (the primary signed-in path): a one-time
 	// link whose page shows the server's own browser, so the user signs
-	// into Google himself and the server builds the profile/cookies.
-	// It needs the engine (browser), the googleauth store (jar) and the
-	// bot (Telegram notify). If it cannot be built, only the link is
-	// disabled — the manual cookie import in /account keeps working.
-	// The completion callback runs async (after the browser closed), so
-	// it captures b (assigned below) rather than taking it as a param.
+	// into Google himself and the server keeps that browser's profile.
+	// It needs the engine (browser) and the bot (Telegram notify). If it
+	// cannot be built, only the link is disabled. The completion
+	// callback runs async (after the browser closed), so it captures b
+	// (assigned below) rather than taking it as a param. Nothing is
+	// stored on completion: the sign-in lives in the persistent profile
+	// on disk, and the callback only notifies.
 	var b *bot.Bot
 	var addProfileSvc *web.AddProfileService
 	if gauth != nil {
 		if base := addProfileBaseURL(cfg); base != "" {
-			if svc, serr := web.NewAddProfileService(web.NewEngineAddProfileBackend(eng), base, log, func(userID int64, name, email string, cookies []byte) {
-				// cookies is the live session as a cookie string
-				// ("name=value; ..."), stored via the string path.
-				sum, err := gauth.SaveCookieString(userID, string(cookies))
-				if err != nil {
-					log.Warnf("[PIPELINE:addprofile] user %d: store live profile failed: %v", userID, err)
-					if b != nil {
-						b.NotifyAddProfileFailed(userID)
-					}
-					return
-				}
+			if svc, serr := web.NewAddProfileService(web.NewEngineAddProfileBackend(eng), base, log, func(userID int64, name, email string) {
 				if b != nil {
-					b.NotifyAddProfile(userID, name, email, sum.Count)
+					b.NotifyAddProfile(userID, name, email)
 				}
 			}); serr != nil {
 				log.Warnf("[PIPELINE:addprofile] live add-profile link unavailable: %v", serr)
@@ -547,7 +526,6 @@ func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 	// like a crash from the outside.
 	b.Broadcast("🛑 <b>Shutting down</b> — stopping active sessions…")
 	eng.StopAll()
-	eng.ShutdownWarm()
 	b.Broadcast("✅ <b>Stopped</b> — all sessions closed cleanly. See you.")
 	log.Infof("bye")
 	return nil

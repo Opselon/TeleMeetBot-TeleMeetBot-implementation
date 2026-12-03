@@ -40,14 +40,13 @@ const (
 	cbAccountConnect = "account:connect"
 	cbAccountRemove  = "account:remove"
 	cbAccountHelp    = "account:help"
-	// cbAccountCookiesImport starts the Google-cookie import flow
-	// (send a cookies.txt export); cbAccountCookiesDelete removes the
-	// stored jar. Cookies — never OAuth — are what sign the Meet tab in.
-	cbAccountCookiesImport = "account:cookies:import"
-	cbAccountCookiesDelete = "account:cookies:delete"
+	// cbAccountRemoveProfile wipes the user's persistent Chromium profile
+	// (and any legacy cookie jar still on disk). The profile — never
+	// OAuth — is what signs the Meet tab in.
+	cbAccountRemoveProfile = "account:profile:remove"
 	// cbAccountAddProfile asks the bot for a one-time live add-profile
 	// link: the user signs into Google inside the server's own browser
-	// and the server builds the profile/cookies itself.
+	// and the server keeps that browser's profile.
 	cbAccountAddProfile = "account:addprofile"
 )
 
@@ -597,7 +596,7 @@ func flowText(step int, meetLink string) string {
 
 Send the <b>Google Meet link</b> (or just the code, e.g. <code>abc-defg-hij</code>).
 
-The bot will join as a guest and wait to be admitted if the host requires it.`
+The bot joins signed in with your stored Google profile and waits to be admitted if the host requires it.`
 	case stepMedia:
 		return fmt.Sprintf(`+ <b>New stream — step 2/2</b>
 
@@ -637,10 +636,13 @@ func switchMediaText(st engine.Status) string {
 
 // confirmText summarises the pending stream. guestName is the effective
 // Meet display name (empty = the server default applies); userQuality is the
-// requested video-quality policy. hasGoogleCookies is the honest join mode:
-// only an imported cookie jar signs the Meet tab in — OAuth alone only sets
-// the display name, so it must never be presented as a signed-in join.
-func confirmText(meetLink, mediaLink string, kind engine.MediaKind, userAudioLang, userMediaMode, userQuality, guestName string, hasGoogleAccount, hasGoogleCookies bool) string {
+// requested video-quality policy. hasGoogleProfile is the honest join mode:
+// only a stored browser profile signs the Meet tab in — OAuth alone only
+// sets the display name, so it must never be presented as a signed-in join.
+// Without a profile the launch is refused outright (there is no guest
+// join), so a confirm card that shows "Guest" can only mean the launch
+// will fail until the profile is added.
+func confirmText(meetLink, mediaLink string, kind engine.MediaKind, userAudioLang, userMediaMode, userQuality, guestName string, hasGoogleAccount, hasGoogleProfile bool) string {
 	kindLabel := "web page"
 	switch kind {
 	case engine.MediaYouTube:
@@ -665,15 +667,15 @@ func confirmText(meetLink, mediaLink string, kind engine.MediaKind, userAudioLan
 	if guestName != "" {
 		sb.WriteString(fmt.Sprintf("\n👤 Joining as: <b>%s</b>\n", esc(truncate(guestName, 60))))
 	}
-	if hasGoogleCookies {
-		sb.WriteString("\n👤 Profile: <b>Signed-in Google</b> 🍪✅\n")
-		sb.WriteString("The bot will join with your imported Google cookies, share a tab and play the media.")
+	if hasGoogleProfile {
+		sb.WriteString("\n👤 Profile: <b>Signed-in Google</b> ✅\n")
+		sb.WriteString("The bot will open your stored browser profile, join signed in, share a tab and play the media.")
 	} else if hasGoogleAccount {
 		sb.WriteString("\n👤 Profile: <b>Google (name only)</b>\n")
-		sb.WriteString("Your Google account is connected, but OAuth alone does not sign the bot into Meet — it only sets the display name above, and the bot still joins as a guest. Import your Google cookies in /account to join signed in.")
+		sb.WriteString("Your Google account is connected, but OAuth alone does not sign the bot into Meet — it only sets the display name above. Add your Google profile in /account to join signed in; without it the launch is refused (there is no guest join).")
 	} else {
-		sb.WriteString("\n👤 Profile: <b>Guest</b> 🚪\n")
-		sb.WriteString("The bot will open Chromium, join as a guest, share a tab and play the media.")
+		sb.WriteString("\n👤 Profile: <b>Not added</b> 🚪\n")
+		sb.WriteString("No Google profile is stored: add it in /account (Add Google profile, live link) before launching — sessions cannot join as guests.")
 	}
 	return sb.String()
 }
@@ -681,12 +683,12 @@ func confirmText(meetLink, mediaLink string, kind engine.MediaKind, userAudioLan
 // confirmKB offers launch, per-field editing and cancel for a pending
 // stream. The two edit buttons preserve the validated value of the other
 // field; "Change links" stays as the full-restart escape hatch.
-func confirmKB(userAudioLang, userMediaMode, userQuality string, hasGoogleAccount, hasGoogleCookies bool) *tgbotapi.InlineKeyboardMarkup {
+func confirmKB(userAudioLang, userMediaMode, userQuality string, hasGoogleAccount, hasGoogleProfile bool) *tgbotapi.InlineKeyboardMarkup {
 	norm := engine.NormalizeAudioLang(userAudioLang)
 	mode := engine.NormalizePlaybackMode(userMediaMode)
-	profileLabel := "👤 Profile: Guest 🚪"
-	if hasGoogleCookies {
-		profileLabel = "👤 Profile: Signed-in 🍪"
+	profileLabel := "👤 Profile: Not added 🚪"
+	if hasGoogleProfile {
+		profileLabel = "👤 Profile: Signed-in"
 	} else if hasGoogleAccount {
 		profileLabel = "👤 Profile: Google (name only)"
 	}

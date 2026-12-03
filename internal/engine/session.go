@@ -60,7 +60,7 @@ const (
 	// swallows every Join click: past this the join fails fast with the
 	// honest reason instead of looping reloads until the deadline.
 	maxPrejoinReloads = 3
-	// maxSigninClicks bounds "Continue as guest" clicks on one sign-in
+	// maxSigninClicks bounds "Sign in with Google" clicks on one sign-in
 	// dialog episode: past this the dialog is declared stuck and the join
 	// fails fast instead of clicking into a dialog Google ignores.
 	maxSigninClicks = 3
@@ -187,20 +187,14 @@ type Session struct {
 	// expiryWarned avoids repeating the "media expired" notice on the card.
 	expiryWarned bool
 
-	// googleCookies holds the stored Google session as a cookie string
-	// ("name=value; name=value", the 9router form), re-rendered from the
-	// encrypted jar at every launch and injected fresh into this
-	// session's own throwaway browser context. It is the ONLY thing
-	// that signs the bot in: there is no persistent profile any more,
-	// and nothing about the sign-in is expected to survive in
-	// Chromium's on-disk store. See profileseed.go.
-	googleCookies string
 	// googleIdentity is the Google account Google itself showed as signed
-	// in when the post-seed verification ran (empty when the session was
+	// in when the myaccount verification ran (empty when the session was
 	// never verified, or the check was inconclusive). It is the identity
 	// the join actually runs under — which may differ from the OAuth
-	// profile or the jar's file name — so the timeout error can name it
-	// instead of guessing.
+	// profile — so the timeout error can name it instead of guessing.
+	// The sign-in itself lives in the owner's persistent Chromium
+	// profile (see Manager.PersistentProfileDir): there is no cookie
+	// string and no injection any more.
 	googleIdentity googleIdentity
 	// owner is the sanitised owner key (Telegram user id) for the persistent
 	// Chromium profile. It rides on the session — never on a manager-wide
@@ -766,12 +760,16 @@ func (s *Session) run() {
 	s.setState(StateStarting, "[1/6] Launching Chromium")
 	s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: starting Chromium browser...", s.ID)
 
-	// Prefer a pre-warmed browser (WarmUp enabled): same isolation guarantees
-	// (fresh profile dir), skips the cold process start. On any warm-path
-	// failure fall back to a cold launch. A session with a persistent profile
-	// never takes the warm browser: the warm process was launched on a
-	// throwaway temp profile, and handing it out would silently drop the
-	// user's sign-in history for that session.
+	// No profile, no session: a session without the owner's persistent
+	// Chromium profile has no Google sign-in to join with, and it must
+	// never fall back to a guest join. The check sits on the real
+	// acquisition path only: the acquireRun seam replaces browser
+	// acquisition entirely (it is how run()'s state machine is tested
+	// without Chromium), so seam-driven runs skip it. The bot
+	// pre-checks the same condition before Start, so in production
+	// this fires only when the profile vanished between the check and
+	// the launch — fail here, before Chromium even starts, with the
+	// actionable error (add the profile via /account).
 	if s.acquireRun != nil {
 		// Test seam: the fake stands in for browser acquisition, so run()'s
 		// state machine, error handling and panic recovery can be exercised
@@ -785,43 +783,31 @@ func (s *Session) run() {
 		}
 		defer release()
 	} else {
-		// Warm browser first — unless this session has a persistent
-		// profile (see the comment above the acquireRun seam).
-		warmed := false
 		if !s.hasPersistentProfile() {
-			if b, release, ok := s.mgr.acquireWarmBrowser(); ok {
-				s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: using warm Chromium (cache warm)", s.ID)
-				defer release()
-				s.mu.Lock()
-				s.browser = b
-				s.mu.Unlock()
-				warmed = true
-			}
+			s.setError(fmt.Errorf("%w (owner %q)", ErrNoGoogleProfile, s.owner))
+			return
 		}
-		if !warmed {
-			b, release, err := s.mgr.acquireBrowser(s.owner)
-			if err != nil {
-				s.setError(fmt.Errorf("start chromium: %w", err))
-				return
-			}
-			defer release()
-			s.mu.Lock()
-			s.browser = b
-			s.mu.Unlock()
+		// Exactly one launch path: the owner's persistent profile
+		// (acquireBrowser). No warm browser, no shared browser, no temp
+		// profile — a warm/shared process was launched without this
+		// user's profile, so handing it out would silently drop the
+		// sign-in for the session.
+		b, release, err := s.mgr.acquireBrowser(s.owner)
+		if err != nil {
+			s.setError(fmt.Errorf("start chromium: %w", err))
+			return
 		}
+		defer release()
+		s.mu.Lock()
+		s.browser = b
+		s.mu.Unlock()
 	}
 
 	s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: Chromium ready", s.ID)
-	// No browser-level cookie seeding here, by design: the Network
-	// domain is not implemented on the browser target, so a
-	// Network.setCookies call on *rod.Browser always fails with -32601
-	// ("'Network.setCookies' wasn't found") even though the stored
-	// cookies are fine. The cookie string is seeded in openMeet()
-	// instead, on the Meet tab's page target — into this session's own
-	// throwaway browser context, never into a persistent profile: the
-	// sign-in lives exactly as long as this browser, and the next
-	// launch re-injects from the jar. See injectGoogleCookies in
-	// profileseed.go.
+	// The browser runs on the owner's persistent profile: the Google
+	// sign-in the user performed once lives in that profile dir, and
+	// openMeet verifies it against Google before the Meet tab loads
+	// (see verifyGoogleSession). Nothing is seeded or injected.
 
 	// Skippable ads: the monitor watches the media tab from the moment it
 	// exists, so a pre-roll is dismissed before it ever reaches the share.
@@ -1903,17 +1889,21 @@ func (s *Session) injectYouTubeCookies(p *rod.Page) error {
 }
 
 // hasPersistentProfile reports whether this session launches Chromium on
-// the owner's persistent user-data-dir instead of a throwaway temp profile
-// (and therefore must never take a pre-warmed browser).
-//
-// RETIRED: persistent profiles are gone (see profileseed.go — the stale
-// profile is what made every re-add a no-op). Every session launches on
-// a throwaway temp profile and injects the cookie string fresh, so this
-// always returns false and sessions may take the warm browser — the
-// 9router lease analogue: the process is reused, the profile is fresh,
-// the cookies are injected per session.
+// the owner's persistent user-data-dir (see
+// Manager.PersistentProfileDir) instead of having no profile at all.
+// It is a configuration-level check — owner set and profiles enabled —
+// not proof the directory exists yet or Google still considers it
+// signed in: a fresh directory is created by the launch and the
+// myaccount check in openMeet is what proves the sign-in. The bot
+// pre-checks directory existence (HasPersistentProfile) before Start,
+// so a session that reaches run() without a profile is a programming
+// or config error, and run() fails it fast rather than joining as a
+// guest.
 func (s *Session) hasPersistentProfile() bool {
-	return false
+	if s.mgr == nil {
+		return false
+	}
+	return s.mgr.PersistentProfileDir(s.owner) != ""
 }
 
 // openMeet loads the Meet page.
@@ -1933,41 +1923,25 @@ func (s *Session) openMeet() error {
 	if _, err := p.EvalOnNewDocument(meetPeerHookJS()); err != nil {
 		s.log.Warnf("[PIPELINE:publish] session %s: install publisher hook: %v", s.ID, err)
 	}
-	if s.googleCookies != "" {
-		// The cookie string is the source of truth, re-rendered from
-		// the encrypted jar at launch: it is injected fresh into this
-		// session's own throwaway browser context. There is no
-		// persistent profile to "already hold" the sign-in any more —
-		// that read was the trap that made every re-add a no-op — so
-		// the injection always runs, on the page target: the Network
-		// domain is not implemented on the browser target, so the
-		// same call on *rod.Browser always fails and the check never
-		// worked there.
-		n := countCookiePairs(s.googleCookies)
-		s.log.Infof("[PIPELINE:googleauth] session %s: seeding %d Google session cookies into the meet tab", s.ID, n)
-		if err := s.injectGoogleCookies(p); err != nil {
-			return err
-		}
-		s.log.Infof("[PIPELINE:googleauth] session %s: %d Google cookies seeded and verified in the meet tab", s.ID, n)
-		// The read-back above only proves the cookies sit in Chromium's
-		// store — it cannot prove Google accepts them. Session
-		// s-e034ad8b proved the difference: 14 cookies "seeded and
-		// verified", yet Google served the signed-out blocked page from
-		// the first observation. Ask Google itself before the Meet tab
-		// loads: a signed-out verdict fails the launch fast instead of
-		// burning the whole join timeout on a gate that can never lift,
-		// and the verified identity is what the join actually runs
-		// under, so a later refusal can name it.
-		verdict := s.verifyGoogleSession()
-		switch {
-		case verdict.conclusive && !verdict.signedIn:
-			return errors.New("Google rejected the stored Google session cookies: the browser is signed out at accounts.google.com after seeding, so no account is signed in for this join. Re-add the profile via /account with the Google account that owns this meeting — the bot will not join as a guest")
-		case verdict.conclusive && verdict.signedIn:
-			s.googleIdentity = verdict.identity
-			s.log.Infof("[PIPELINE:googleauth] session %s: Google confirms signed in as %s (%s)", s.ID, verdict.identity.Name, verdict.identity.Email)
-		default:
-			s.log.Warnf("[PIPELINE:googleauth] session %s: could not confirm the Google sign-in against accounts.google.com (%v); continuing — the Meet flow is the ground truth", s.ID, verdict.err)
-		}
+	// The browser runs on the owner's persistent profile: the sign-in
+	// lives in that profile dir, nothing is seeded or injected. Ask
+	// Google itself whether the profile is signed in, before the Meet
+	// tab loads: a signed-out verdict fails the launch fast instead of
+	// burning the whole join timeout on a gate that can never lift, and
+	// the verified identity is what the join actually runs under, so a
+	// later refusal can name it. (A read-back of the cookie store
+	// cannot prove this: session s-e034ad8b had 14 cookies "seeded and
+	// verified" in the tab, yet Google served the signed-out blocked
+	// page from the first observation.)
+	verdict := s.verifyGoogleSession()
+	switch {
+	case verdict.conclusive && !verdict.signedIn:
+		return errors.New("the Google profile is not signed in: the browser is signed out at accounts.google.com, so no account is signed in for this join. Re-add the profile via /account with the Google account that owns this meeting — the bot will not join as a guest")
+	case verdict.conclusive && verdict.signedIn:
+		s.googleIdentity = verdict.identity
+		s.log.Infof("[PIPELINE:googleauth] session %s: Google confirms signed in as %s (%s)", s.ID, verdict.identity.Name, verdict.identity.Email)
+	default:
+		s.log.Warnf("[PIPELINE:googleauth] session %s: could not confirm the Google sign-in against accounts.google.com (%v); continuing — the Meet flow is the ground truth", s.ID, verdict.err)
 	}
 	if err := p.Timeout(60 * time.Second).Navigate(s.MeetURL); err != nil {
 		return fmt.Errorf("load meet link: %w", err)
@@ -2081,8 +2055,8 @@ func (s *Session) joinMeeting() error {
 
 	// Sign-in dialog episode bookkeeping. One episode is one continuous run
 	// of signin-dialog observations; it ends when the dialog clears (the
-	// guest click worked) or the page leaves the dialog. signinClicks
-	// counts "Continue as guest" clicks in this episode; past
+	// sign-in click worked) or the page leaves the dialog. signinClicks
+	// counts "Sign in with Google" clicks in this episode; past
 	// maxSigninClicks the dialog is declared stuck and the join fails fast.
 	var signinSince time.Time
 	signinClicks := 0
@@ -2258,8 +2232,8 @@ func (s *Session) joinMeeting() error {
 			lastBlockedInfo = info
 			kind := blockedEntryKind(info)
 			switch kind {
-			case "guest-refused":
-				return fmt.Errorf("Google refuses guest entry to this meeting: %q — the page demands a sign-in or a permission a guest cannot supply, so waiting for the host cannot clear it. if the room is already open, connect a Google account via /account: Meet sometimes refuses guests that are not signed in", truncateStr(info, 200))
+			case "signin-refused":
+				return fmt.Errorf("Google refused the signed-in profile's entry to this meeting: %q — the page demands a sign-in or a permission the stored profile cannot supply, so waiting for the host cannot clear it. re-add the profile via /account with the Google account that owns this meeting link", truncateStr(info, 200))
 			case "host-not-started":
 				sawHostNotStarted = true
 			}
@@ -2305,26 +2279,26 @@ func (s *Session) joinMeeting() error {
 			// Meet bounces an unstarted meeting back to its home screen
 			// after ~60s, and the home screen says "Sign in" — but the
 			// meeting may start minutes later, and the blocked case already
-			// plans for that bounce by re-requesting entry. The guest flow
-			// must not die on the bounce: only a sign-in demand served ON
-			// the meeting link itself (or a redirect to Google's sign-in)
-			// is a genuine gate a guest cannot pass. Anything else is the
-			// bounce, and the bot re-enters as a guest on the blocked
+			// plans for that bounce by re-requesting entry. Only a sign-in
+			// demand served ON the meeting link itself (or a redirect to
+			// Google's sign-in) is a genuine gate: the profile's sign-in
+			// was rejected for this meeting, and re-entering cannot fix
+			// it. Anything else is the bounce, and the bot re-enters —
+			// signed in, on the same persistent profile — on the blocked
 			// stage's cadence until the gate lifts or the deadline hits.
+			// There is no guest re-entry any more: every session joins
+			// signed in or not at all.
 			if s.meetSignInGate() {
-				if len(s.googleCookies) > 0 {
-					return errors.New("Google account cookies were rejected or expired; please re-export and update via /account")
-				}
-				return errors.New("this meeting only allows signed-in Google accounts to join; TeleMeetBot joins as a guest only (add your Google account in /account)")
+				return errors.New("Google rejected the signed-in Google profile for this meeting; re-add the profile via /account with the Google account that owns this meeting link — the bot will not join as a guest")
 			}
 			resetClick()
 			extendWaitForHost()
-			s.setState(StateWaitingForAdmission, "[4/6] Meeting sent us back to the sign-in screen: re-entering as a guest…")
+			s.setState(StateWaitingForAdmission, "[4/6] Meeting sent us back to the sign-in screen: re-entering signed in…")
 			interval := currentReloadWait
 			if time.Since(s.lastMeetLoad) >= interval {
 				reloadCount++
 				currentReloadWait = computeReloadInterval(reloadCount)
-				s.log.Infof("[PIPELINE:meet] session %s: sign-in screen is the bounced home page, re-requesting entry as a guest (attempt %d, waited %s)",
+				s.log.Infof("[PIPELINE:meet] session %s: sign-in screen is the bounced home page, re-requesting entry signed in (attempt %d, waited %s)",
 					s.ID, reloadCount, time.Since(hostWaitStarted).Round(time.Second))
 				if err := reenter(reloadCount); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
@@ -2342,7 +2316,7 @@ func (s *Session) joinMeeting() error {
 					}
 					pace = remaining
 				}
-				s.logHostWait(&lastWaitNote, "login", "bounced to the sign-in screen, waiting to re-enter as a guest", reloadCount, hostWaitStarted)
+				s.logHostWait(&lastWaitNote, "login", "bounced to the sign-in screen, waiting to re-enter signed in", reloadCount, hostWaitStarted)
 			}
 		case "botcheck":
 			// Google's bot-verification interstitial, shown to datacenter
@@ -2418,27 +2392,14 @@ func (s *Session) joinMeeting() error {
 			if signinSince.IsZero() {
 				signinSince = time.Now()
 			}
-			action := s.signinDialogAction()
-			var clicked bool
-			var actionLabel string
-			if action == "signin-google" {
-				s.setState(StateJoining, "[4/6] Google asks how to join — signing in with the stored Google account…")
-				actionLabel = "Sign in with Google"
-				clicked = s.clickSignInWithGoogle()
-				if !clicked {
-					// The Google button is not clickable where the
-					// classifier can see it: fall back to the guest
-					// button rather than stalling the episode (the
-					// login case fails fast if the guest path leads
-					// back to a sign-in demand).
-					actionLabel = "Continue as guest"
-					clicked = s.clickContinueAsGuest()
-				}
-			} else {
-				s.setState(StateJoining, "[4/6] Google asks how to join — continuing as a guest…")
-				actionLabel = "Continue as guest"
-				clicked = s.clickContinueAsGuest()
-			}
+			// There is no guest fallback: the bot joins signed in
+			// with the stored profile only. If the "Sign in with
+			// Google" button cannot be clicked where the classifier
+			// can see it, the dialog is re-observed and the loop
+			// fails honestly after maxSigninClicks.
+			s.setState(StateJoining, "[4/6] Google asks how to join — signing in with the stored Google account…")
+			actionLabel := "Sign in with Google"
+			clicked := s.clickSignInWithGoogle()
 			signinClicks++
 			if !clicked {
 				s.log.Warnf("[PIPELINE:meet] session %s: sign-in dialog present but no sign-in button could be clicked (attempt %d/%d)", s.ID, signinClicks, maxSigninClicks)
@@ -2454,7 +2415,7 @@ func (s *Session) joinMeeting() error {
 			s.log.Infof("[PIPELINE:meet] session %s: after %q (click %d): fresh stage=%s %q", s.ID, actionLabel, signinClicks, afterStage, afterInfo)
 			if afterStage == "signin-dialog" {
 				if signinClicks >= maxSigninClicks {
-					return fmt.Errorf("meet join failed: Google's sign-in dialog would not dismiss — %q had no effect after %d clicks in %s (the dialog may render where the bot cannot click it). the guest name was never filled and Join was never clicked behind the dialog", actionLabel, signinClicks, time.Since(signinSince).Round(time.Second))
+					return fmt.Errorf("meet join failed: Google's sign-in dialog would not dismiss — %q had no effect after %d clicks in %s (the dialog may render where the bot cannot click it). the display name was never filled and Join was never clicked behind the dialog", actionLabel, signinClicks, time.Since(signinSince).Round(time.Second))
 				}
 				pace = 2 * time.Second
 			} else {
@@ -2579,32 +2540,30 @@ func (s *Session) joinMeeting() error {
 		// (120s) PLUS admit_wait_seconds (300s), not either alone. And
 		// "the host hasn't started the meeting" is claimed only when a
 		// blocked page actually said so (sawHostNotStarted); otherwise
-		// the error says what is known — Google kept refusing guest
-		// entry — and offers the two live possibilities instead of
-		// presenting the bot's inference as Google's fact.
+		// the error says what is known — Google kept refusing entry to
+		// the signed-in profile — and names the account it ran under
+		// instead of presenting the bot's inference as Google's fact.
 		waited := deadline.Sub(hostWaitStarted).Round(time.Second)
 		if sawHostNotStarted {
-			return fmt.Errorf("timed out waiting %s for the meeting to accept guests (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google said the meeting hadn't started — the meeting opener must be inside the call with the account that created the link; the bot joins automatically the moment the room opens", waited, timeout, admitWait, reloadCount, lastBlockedInfo)
+			return fmt.Errorf("timed out waiting %s for the meeting to accept entry (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google said the meeting hadn't started — the meeting opener must be inside the call with the account that created the link; the bot joins automatically the moment the room opens", waited, timeout, admitWait, reloadCount, lastBlockedInfo)
 		}
-		if len(s.googleCookies) > 0 {
-			// A Google account IS connected, so "connect one via
-			// /account" would be a lie: say which account the join
-			// actually ran under (verified against Google before
-			// joining, when the check ran) and what to do about it.
-			// The meeting may expect a different account than the one
-			// stored, or Google may have rejected this browser — either
-			// way the stored profile is the thing to fix, not the host.
-			who := "the stored Google account"
-			if s.googleIdentity.Email != "" {
-				if s.googleIdentity.Name != "" {
-					who = fmt.Sprintf("%s (%s)", s.googleIdentity.Name, s.googleIdentity.Email)
-				} else {
-					who = s.googleIdentity.Email
-				}
+		// Every session joins signed in, so say which account the join
+		// actually ran under (verified against Google before joining,
+		// when the check ran) and what to do about it. The meeting may
+		// expect a different account than the one stored, or Google may
+		// have rejected this browser — either way the stored profile is
+		// the thing to fix, not the host. There is no guest branch any
+		// more: "connect one via /account" would be a lie when the
+		// join already ran signed in.
+		who := "the stored Google account"
+		if s.googleIdentity.Email != "" {
+			if s.googleIdentity.Name != "" {
+				who = fmt.Sprintf("%s (%s)", s.googleIdentity.Name, s.googleIdentity.Email)
+			} else {
+				who = s.googleIdentity.Email
 			}
-			return fmt.Errorf("timed out waiting %s for the meeting to accept entry (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google kept refusing entry even though the session was signed in as %s. The meeting may expect a different Google account than the one stored, or Google rejected this browser: re-add the profile via /account with the Google account that owns this meeting link", waited, timeout, admitWait, reloadCount, lastBlockedInfo, who)
 		}
-		return fmt.Errorf("timed out waiting %s for the meeting to accept guests (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google kept refusing guest entry without saying the meeting hadn't started — the host may not have started the meeting yet, or guests may need an invitation or admission; if the room is already open, connect a Google account via /account: Meet sometimes refuses guests that are not signed in", waited, timeout, admitWait, reloadCount, lastBlockedInfo)
+		return fmt.Errorf("timed out waiting %s for the meeting to accept entry (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google kept refusing entry even though the session was signed in as %s. The meeting may expect a different Google account than the one stored, or Google rejected this browser: re-add the profile via /account with the Google account that owns this meeting link", waited, timeout, admitWait, reloadCount, lastBlockedInfo, who)
 	}
 	return fmt.Errorf("meet join timed out after %s (stage=%s)", timeout, lastStage)
 }

@@ -22,15 +22,18 @@ import (
 
 	"github.com/go-rod/rod"
 
-	"github.com/Opselon/TeleMeetBot/internal/googleauth"
 	mediateam "github.com/Opselon/TeleMeetBot/internal/media"
 	"github.com/Opselon/TeleMeetBot/internal/netcap"
 )
 
 // BrowserConfig is the browser subset of the app configuration.
 type BrowserConfig struct {
-	Executable   string
-	Headless     bool
+	Executable string
+	Headless   bool
+	// PerSession is RETIRED as a launch-mode selector (2026-12-04,
+	// persistent-profile rework): sessions always launch their own
+	// browser on the owner's persistent profile now. The field is
+	// still parsed so old configs keep loading; it is ignored.
 	PerSession   bool
 	Display      string
 	WindowWidth  int
@@ -55,20 +58,25 @@ type BrowserConfig struct {
 	// Empty disables it. Nothing session-specific (cookies, storage,
 	// meeting state) is written there — only Chromium's HTTP cache.
 	CacheDir string
-	// WarmUp pre-launches one idle Chromium at manager start so the first
-	// session skips the cold browser start.
+	// WarmUp is RETIRED (2026-12-04, persistent-profile rework): the
+	// shared-browser warm-up pool it fed was deleted — every session now
+	// launches its own browser on the owner's persistent profile. The
+	// field is still parsed so old configs keep loading; it is ignored.
 	WarmUp bool
-	// ProfileDir is RETIRED and ignored: it used to make every session of
-	// ONE user reuse the same Chromium user-data-dir under
-	// <ProfileDir>/<owner>/, so the Google sign-in survived across
-	// sessions. That design is what made every re-add a no-op — the
-	// sign-in browser read the stale seeded cookies back from the
-	// shared profile and exported them as a fresh sign-in — so
-	// persistent profiles are gone: every session launches on a
-	// throwaway temp profile and injects the cookie string fresh (the
-	// 9router model; see profileseed.go). The field stays so existing
-	// configs keep parsing; its value is never used. The config's
-	// default (<data_dir>/browser-profiles) is likewise inert.
+	// ProfileDir is the root for the per-user persistent Chromium
+	// profiles: one user-data-dir per user at
+	// <ProfileDir>/<owner>/ (owner = the sanitised Telegram user id),
+	// inside the mounted data volume so it survives container swaps.
+	// The sign-in browser (add-profile link) and every Meet session
+	// for that user launch on this directory, so the Google sign-in
+	// the user performs once persists across sessions — the whole
+	// browser state, not replayed cookies. Empty (the "-" opt-out in
+	// config normalize) disables persistent profiles: sessions then
+	// fail fast with ErrNoGoogleProfile instead of joining as a
+	// guest. Default (<data_dir>/browser-profiles) comes from config
+	// normalize; in the container data_dir is /data, so a profile
+	// lives at /data/browser-profiles/<telegram-id> (host:
+	// /root/telemeetbot-data/browser-profiles/<telegram-id>).
 	ProfileDir string
 }
 
@@ -225,16 +233,11 @@ type StartRequest struct {
 	Queue []string
 	// GuestName optionally overrides the configured default Meet guest name.
 	GuestName string
-	// GoogleCookies injects authenticated Google account cookies into the session context.
-	// It is a cookie STRING ("name=value; name=value", the 9router form),
-	// re-rendered from the encrypted jar at every launch and injected
-	// fresh into the session's own throwaway browser context — never
-	// into a persistent profile. Empty means a guest join.
-	GoogleCookies string
-	// Owner tags the user the session belongs to (a Telegram user id is
-	// ideal). It used to select the owner's persistent Chromium profile
-	// directory; persistent profiles are retired, so it is now only an
-	// audit tag carried on the session. Sanitised at the boundary.
+	// Owner tags the user the session belongs to (a Telegram user id).
+	// It selects the owner's persistent Chromium profile directory
+	// (<ProfileDir>/<owner>/). Sanitised at the boundary; an empty
+	// owner has no profile and the session fails fast with
+	// ErrNoGoogleProfile instead of joining as a guest.
 	Owner string
 	// Volume overrides the configured default player volume (1-100; 0 = global default).
 	Volume int
@@ -277,22 +280,14 @@ type Manager struct {
 	mu       sync.RWMutex
 	sessions map[SessionID]*Session
 
-	sharedMu sync.Mutex
-	shared   *sharedBrowser
-
 	// cachePool recycles persistent HTTP cache dirs across per-session
 	// launches. Nil when BrowserCacheDir is empty (caching disabled).
 	cachePool *browserCachePool
 
-	// warmMu guards the warm browser slot.
-	warmMu       sync.Mutex
-	warm         *warmBrowser
-	warmDisabled bool
-
 	// launchFn launches one browser. It is nil in production, where
 	// launchBrowser runs the real rod launcher; package tests substitute a
-	// fake so the browser lifecycle (the shared-browser refcount, the cache
-	// pool handoff, the close semantics) can be exercised without Chromium.
+	// fake so the browser lifecycle (the cache pool handoff, the close
+	// semantics) can be exercised without Chromium.
 	launchFn func(opts launchOptions) (*rod.Browser, func(), error)
 
 	// netcap is the adaptive network capability layer: it answers "which
@@ -309,53 +304,37 @@ type Manager struct {
 	// so a second user's Start could hand the first user's session the
 	// second user's profile. The owner now rides on the Session itself
 	// (Session.owner) and is passed to acquireBrowser by the session that
-	// owns the launch. (Persistent profiles themselves are retired too:
-	// see BrowserConfig.ProfileDir.)
+	// owns the launch.
+
+	// addProfileMu guards addProfileOwners: the owners whose live
+	// sign-in browser (add-profile link) is currently open. Chromium
+	// cannot open one profile dir twice, so a session for an owner
+	// with a live sign-in browser — and a second sign-in browser for
+	// the same owner — are both refused while the entry is held.
+	// StartAddProfile registers, AddProfileSession.Close unregisters.
+	addProfileMu     sync.Mutex
+	addProfileOwners map[string]bool
 }
 
-// ErrGoogleCookiesExpired is returned by Start when the request carries
-// stored Google cookies whose required session cookies are missing or
-// expired. The caller must tell the user to re-export via /account; the
-// session must never silently fall back to a guest join.
-var ErrGoogleCookiesExpired = errors.New("stored Google cookies are expired or incomplete; please re-export them from your browser via /account")
+// ErrNoGoogleProfile is returned when a session (or a profile removal)
+// needs the owner's persistent Chromium profile and there is none:
+// ProfileDir is disabled, the owner is empty, or the directory does
+// not exist yet (the user has never signed in via the /account live
+// link). The caller must tell the user to add the profile via
+// /account; the session must never silently fall back to a guest join.
+var ErrNoGoogleProfile = errors.New("no Google profile stored for this user; add it via /account (Add Google profile, live link) and sign in once, then start the session again")
 
-// validGoogleCookieString parses a cookie string and returns its
-// canonical form (the session set, in canonical order). It returns
-// false when the string has no SID — the jar cannot sign the bot in
-// any more. The string carries no expiry (9router form), so expiry is
-// enforced where the string is rendered from the jar
-// (googleauth.LoadCookieString), not here.
-func validGoogleCookieString(s string) (string, bool) {
-	parsed, err := googleauth.ParseCookieString([]byte(s))
-	if err != nil {
-		return "", false
-	}
-	for _, c := range parsed {
-		if c.Name == "SID" && c.Value != "" {
-			return parsed.SessionCookies().CookieString(), true
-		}
-	}
-	return "", false
-}
-
-// warmBrowser holds a pre-launched, idle browser waiting for a session.
-type warmBrowser struct {
-	browser  *rod.Browser
-	cacheDir string
-	launchAt time.Time
-	close    func()
-}
+// ErrProfileInUse is returned when a second session — or a sign-in
+// browser — is requested for an owner whose profile is already in use
+// by a running session or a live sign-in browser. Chromium locks the
+// profile dir, so the second launch cannot proceed; stop the running
+// session (or close the sign-in link) first.
+var ErrProfileInUse = errors.New("this Google profile is already in use by a running session or a live sign-in browser for the same user; stop it first")
 
 // maxFinishedSessions bounds how many ended sessions stay in the map. They are
 // kept so the dashboard/history can still render them, but the map must not
 // grow for the lifetime of the process.
 const maxFinishedSessions = 10
-
-type sharedBrowser struct {
-	browser *rod.Browser
-	close   func()
-	refs    int
-}
 
 // NewManager builds an engine manager. The returned manager does not launch a
 // browser until the first session starts.
@@ -364,14 +343,17 @@ func NewManager(browser BrowserConfig, media MediaOptions, meet MeetOptions, log
 		log = noopLogger{}
 	}
 	mgr := &Manager{
-		browserCfg:  browser,
-		mediaCfg:    media,
-		meetCfg:     meet,
-		log:         log,
-		events:      make(chan Event, 128),
-		sessions:    map[SessionID]*Session{},
-		maxSessions: 1,
-		netcap:      netcap.New(),
+		browserCfg: browser,
+		mediaCfg:   media,
+		meetCfg:    meet,
+		log:        log,
+		events:     make(chan Event, 128),
+		sessions:   map[SessionID]*Session{},
+		// The profile-lock registry starts empty: no sign-in browser
+		// is live until StartAddProfile registers one.
+		addProfileOwners: map[string]bool{},
+		maxSessions:      1,
+		netcap:           netcap.New(),
 	}
 	if dir := strings.TrimSpace(browser.CacheDir); dir != "" {
 		mgr.cachePool = newBrowserCachePool(dir)
@@ -646,19 +628,6 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 		return nil, fmt.Errorf("%w: install yt-dlp or set download.enabled to use Download & Stream", ErrDownloadUnavailable)
 	}
 
-	// Signed-in was requested: the string must still be able to sign in.
-	// A string without SID fails the launch HERE, before Chromium even
-	// starts — never a silent guest join, never a session that looks
-	// signed-in until Google refuses it at the door.
-	googleCookies := req.GoogleCookies
-	if googleCookies != "" {
-		kept, ok := validGoogleCookieString(googleCookies)
-		if !ok {
-			return nil, ErrGoogleCookiesExpired
-		}
-		googleCookies = kept
-	}
-
 	audioLang := NormalizeAudioLang(req.AudioLang)
 	if strings.TrimSpace(req.AudioLang) == "" {
 		if m.mediaCfg.DefaultAudioLang != "" {
@@ -712,7 +681,6 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 		autoAdvance:       autoAdvance,
 		rng:               mathrand.New(mathrand.NewSource(time.Now().UnixNano())),
 		adSkipEnabled:     m.mediaCfg.SkipYouTubeAds,
-		googleCookies:     googleCookies,
 		owner:             m.cleanProfileOwner(req.Owner),
 		guestNameOverride: req.GuestName,
 	}
@@ -738,16 +706,31 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 	// Enforce the concurrent-session cap and keep the finished-session map
 	// bounded, atomically with the insert: two simultaneous Start calls must
 	// not both pass a "check then insert" fence.
+	//
+	// Profile lock, both directions: Chromium locks the profile dir, so
+	// a second session for the same owner while one is already running
+	// cannot open the same profile — refuse it here with a clear
+	// message instead of letting Chromium fail the launch. (The mirror
+	// rule — no sign-in browser while a session runs — lives in
+	// StartAddProfile and in the add-profile check below.)
 	active := 0
 	meetCode := Shortcode(meetURL)
 	for _, other := range m.sessions {
 		if st := other.snapshotState(); !IsTerminalState(st) {
+			if other.owner != "" && other.owner == s.owner {
+				m.mu.Unlock()
+				return nil, fmt.Errorf("%w (session %s is already running for this user)", ErrProfileInUse, other.ID)
+			}
 			if (meetCode != "" && Shortcode(other.MeetURL) == meetCode) || other.MeetURL == meetURL {
 				m.mu.Unlock()
 				return nil, fmt.Errorf("a session (%s) is already running or joining meeting %s", other.ID, meetURL)
 			}
 			active++
 		}
+	}
+	if m.addProfileActive(s.owner) {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w (a live sign-in browser is open for this user; close it first)", ErrProfileInUse)
 	}
 	if m.maxSessions > 0 && active >= m.maxSessions {
 		m.mu.Unlock()
@@ -813,74 +796,20 @@ func (m *Manager) SetEgressOverride(proxy string, meetViaProxy bool) {
 }
 
 func (m *Manager) acquireBrowser(owner string) (*rod.Browser, func(), error) {
-	// owner is retained for call-site compatibility; sessions no longer
-	// use persistent profiles, so it selects nothing here.
-	opts := launchOptions{browser: m.browserCfg, meet: m.meetCfg, forMeet: true}
+	// THE one browser-launch path for sessions: the owner's persistent
+	// Chromium profile. There is no temp profile, no shared browser and
+	// no warm browser any more — a shared process cannot hold two
+	// users' sign-ins, and a temp profile cannot hold any sign-in at
+	// all (live proof 2026-12-03: cookie replay into a fresh profile
+	// did not hold a Google session even 20 seconds after sign-in).
+	// keepUserData is what keeps the profile on disk at close: the
+	// sign-in the user performed once must survive this session.
+	dir := m.PersistentProfileDir(owner)
+	if dir == "" {
+		return nil, nil, fmt.Errorf("%w (owner %q has no persistent profile dir)", ErrNoGoogleProfile, m.cleanProfileOwner(owner))
+	}
+	opts := launchOptions{browser: m.browserCfg, meet: m.meetCfg, forMeet: true, userData: dir, keepUserData: true}
 	m.applyMediaEgress(&opts)
-
-	if !m.browserCfg.PerSession {
-		m.sharedMu.Lock()
-		defer m.sharedMu.Unlock()
-		if m.shared == nil {
-			var cacheDir string
-			if m.cachePool != nil {
-				if d, err := m.cachePool.acquire(); err == nil {
-					cacheDir = d
-					opts.cacheDir = d
-				}
-			}
-			b, closeFn, err := m.launch(opts)
-			if err != nil {
-				if cacheDir != "" && m.cachePool != nil {
-					m.cachePool.release(cacheDir)
-				}
-				return nil, nil, err
-			}
-			m.shared = &sharedBrowser{
-				browser: b,
-				close: func() {
-					closeFn()
-					if cacheDir != "" && m.cachePool != nil {
-						m.cachePool.release(cacheDir)
-					}
-				},
-			}
-		}
-		m.shared.refs++
-		var once sync.Once
-		return m.shared.browser, func() {
-			once.Do(func() {
-				m.sharedMu.Lock()
-				defer m.sharedMu.Unlock()
-				// Decrement the STRUCT field, not a per-acquire copy. The
-				// historical code snapshotted refs into a local and decremented
-				// the copy, so the first acquirer of a shared browser (whose
-				// captured value is 1) closed it while later sessions were
-				// still using it, and the struct counter never reached zero at
-				// all — every release after that under-counted.
-				if m.shared != nil {
-					m.shared.refs--
-					if m.shared.refs <= 0 {
-						m.shared.close()
-						m.shared = nil
-					}
-				}
-			})
-		}, nil
-	}
-
-	// Per-session mode: every session gets a throwaway temp profile —
-	// persistent profiles are retired (see profileseed.go). The temp
-	// dir is created here and deleted on close, so nothing about the
-	// sign-in is expected to survive the session: the next launch
-	// re-injects the cookie string from the jar.
-	if opts.userData == "" {
-		dir, err := tempProfileDir()
-		if err != nil {
-			return nil, nil, err
-		}
-		opts.userData = dir
-	}
 
 	// Persistent cache: exclusive dir from the recycle pool (nil pool when
 	// caching is disabled). Release returns it for the next launch.
@@ -890,16 +819,15 @@ func (m *Manager) acquireBrowser(owner string) (*rod.Browser, func(), error) {
 			m.log.Warnf("[PIPELINE:browser] persistent cache unavailable, continuing without: %v", err)
 		} else {
 			opts.cacheDir = cacheDir
-			b, closeFn, err := launchBrowser(opts, m.log)
+			b, closeFn, err := m.launch(opts)
 			if err != nil {
 				m.cachePool.release(cacheDir)
 				return nil, nil, err
 			}
-			innerOnce := closeFn
 			var once sync.Once
 			return b, func() {
 				once.Do(func() {
-					innerOnce()
+					closeFn()
 					m.cachePool.release(cacheDir)
 				})
 			}, nil
@@ -954,131 +882,129 @@ func (m *Manager) applyMediaEgress(opts *launchOptions) {
 	m.log.Warnf("[PIPELINE:browser] primary media egress %s is blocked and no unblocked alternative is configured; keeping it", configured)
 }
 
-// WarmUp pre-launches one idle Chromium so the next session skips the cold
-// start. The warm browser is only a started process with a blank page: no
-// meeting is joined, no camera/mic is enabled, nothing is presented. It is
-// consumed by the next acquireWarmBrowser() call; if warm-up is disabled or
-// a warm browser is already waiting, this is a no-op.
-func (m *Manager) WarmUp() error {
-	m.warmMu.Lock()
-	defer m.warmMu.Unlock()
-	if m.warm != nil {
-		return nil // already warm
+// PersistentProfileDir resolves the owner's persistent Chromium
+// profile directory: <ProfileDir>/<owner>/, where owner is the
+// sanitised Telegram user id. Empty when profiles are disabled
+// (ProfileDir empty, the "-" opt-out) or the owner is empty — the
+// caller must then fail fast with ErrNoGoogleProfile, never fall back
+// to a temp profile or a guest join.
+//
+// Container path: /data/browser-profiles/<telegram-id> (data_dir is
+// /data in the container); host path:
+// /root/telemeetbot-data/browser-profiles/<telegram-id>. The directory
+// is created by the browser launch (launchBrowser MkdirAll); it is
+// NEVER created speculatively here, so HasPersistentProfile can tell
+// "never signed in" (no dir) from "signed in before" (dir exists).
+// It is also deliberately NOT under <data_dir>/user-profiles: that
+// tree holds the googleauth OAuth files, while browser-profiles is the
+// config-documented root for per-user Chromium profiles (see
+// config.BrowserConfig.ProfileDir), already mounted on the host.
+func (m *Manager) PersistentProfileDir(owner string) string {
+	clean := m.cleanProfileOwner(owner)
+	if clean == "" {
+		return ""
 	}
-	dir, err := tempProfileDir()
-	if err != nil {
-		return fmt.Errorf("warm-up profile: %w", err)
+	root := strings.TrimSpace(m.browserCfg.ProfileDir)
+	if root == "" {
+		return ""
 	}
-	opts := launchOptions{browser: m.browserCfg, meet: m.meetCfg, forMeet: true, userData: dir}
-	m.applyMediaEgress(&opts)
-	if m.cachePool != nil {
-		cacheDir, err := m.cachePool.acquire()
-		if err == nil {
-			opts.cacheDir = cacheDir
+	return filepath.Join(root, clean)
+}
+
+// HasPersistentProfile reports whether the owner has a persistent
+// Chromium profile directory on disk — i.e. the user has signed in
+// via the /account live link at least once. It says nothing about
+// whether Google still considers that profile signed in; only the
+// myaccount check in openMeet can prove that.
+func (m *Manager) HasPersistentProfile(owner string) bool {
+	dir := m.PersistentProfileDir(owner)
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+// RemovePersistentProfile wipes the owner's persistent Chromium
+// profile directory — the explicit /account "remove profile" action.
+// It refuses while a session or a live sign-in browser holds the
+// profile (ErrProfileInUse) and reports ErrNoGoogleProfile when there
+// is nothing to remove. The legacy encrypted cookie jar
+// (google_cookies.json) is NOT removed here: the engine does not own
+// that file — the bot's remove-profile handler deletes it alongside,
+// so one user action clears both the profile and the superseded jar.
+// Only this method (and the add-profile/session launches, which keep
+// the dir) ever deletes a profile directory.
+func (m *Manager) RemovePersistentProfile(owner string) error {
+	clean := m.cleanProfileOwner(owner)
+	if clean == "" {
+		return ErrNoGoogleProfile
+	}
+	for _, s := range m.Active() {
+		if s.owner == clean {
+			return fmt.Errorf("%w (session %s is still running for this user; stop it first)", ErrProfileInUse, s.ID)
 		}
 	}
-	b, closeFn, err := launchBrowser(opts, m.log)
-	if err != nil {
-		if opts.cacheDir != "" && m.cachePool != nil {
-			m.cachePool.release(opts.cacheDir)
-		}
-		_ = os.RemoveAll(dir)
-		return fmt.Errorf("warm-up launch: %w", err)
+	if m.addProfileActive(clean) {
+		return fmt.Errorf("%w (a live sign-in browser is open for this user; close it first)", ErrProfileInUse)
 	}
-	// Light handshake sanity check only (about:blank level, no navigation).
-	m.warm = &warmBrowser{
-		browser:  b,
-		cacheDir: opts.cacheDir,
-		launchAt: time.Now(),
-		close: func() {
-			closeFn()
-			if opts.cacheDir != "" && m.cachePool != nil {
-				m.cachePool.release(opts.cacheDir)
-			}
-			_ = os.RemoveAll(dir)
-		},
+	dir := m.PersistentProfileDir(clean)
+	if dir == "" {
+		return ErrNoGoogleProfile
 	}
-	m.log.Infof("[PIPELINE:browser] warm browser ready (cache=%t)", opts.cacheDir != "")
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return ErrNoGoogleProfile
+	} else if err != nil {
+		return fmt.Errorf("stat Google profile dir: %w", err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("remove Google profile dir: %w", err)
+	}
+	m.log.Infof("[PIPELINE:googleauth] user %s: persistent Chromium profile removed", clean)
 	return nil
 }
 
-// acquireWarmBrowser hands the warm browser to a session, if one is ready.
-// The second return reports whether a warm browser was consumed. The caller
-// still creates its own media/meet tabs; only the process and HTTP cache are
-// reused. If the warm browser has died (crash, CDP disconnect), it is cleaned
-// up and false is returned so the session falls back to a cold launch.
-func (m *Manager) acquireWarmBrowser() (*rod.Browser, func(), bool) {
-	m.warmMu.Lock()
-	defer m.warmMu.Unlock()
-	if m.warm == nil {
-		return nil, nil, false
-	}
-	w := m.warm
-	m.warm = nil
-	// Liveness check: a crashed warm browser must not be handed out.
-	if w.browser == nil {
-		w.close()
-		return nil, nil, false
-	}
-	var once sync.Once
-	release := func() {
-		once.Do(w.close)
-	}
-	return w.browser, release, true
-}
-
-// WarmNeeded reports whether a warm browser is missing while no session is
-// running — exactly the state the keep-warm loop refills.
-func (m *Manager) WarmNeeded() bool {
-	m.warmMu.Lock()
-	warm := m.warm != nil
-	m.warmMu.Unlock()
-	if warm {
+// registerAddProfile claims the owner's profile for a live sign-in
+// browser. False when another sign-in browser already holds it (the
+// web service also enforces one link per user; this is the engine's
+// own lock, so two links can never open one profile dir twice).
+func (m *Manager) registerAddProfile(owner string) bool {
+	m.addProfileMu.Lock()
+	defer m.addProfileMu.Unlock()
+	if m.addProfileOwners[owner] {
 		return false
 	}
-	return len(m.Active()) == 0
+	m.addProfileOwners[owner] = true
+	return true
 }
 
-// KeepWarm refills the warm-browser slot whenever it is consumed and the
-// engine is idle, so the NEXT session always skips the cold start — not just
-// the first one after process launch. It returns when ctx is cancelled.
-// Failures are logged and retried on the next tick; they never crash.
-func (m *Manager) KeepWarm(ctx context.Context, every time.Duration) {
-	if every <= 0 {
-		every = time.Minute
-	}
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if !m.WarmNeeded() {
-				continue
-			}
-			if err := m.WarmUp(); err != nil {
-				m.log.Warnf("[PIPELINE:browser] keep-warm refill failed (will retry): %v", err)
-			}
-		}
-	}
+// unregisterAddProfile releases a claim made by registerAddProfile.
+// Called by AddProfileSession.Close; idempotent.
+func (m *Manager) unregisterAddProfile(owner string) {
+	m.addProfileMu.Lock()
+	defer m.addProfileMu.Unlock()
+	delete(m.addProfileOwners, owner)
 }
 
-// ShutdownWarm closes any idle warm browser (application shutdown path).
-func (m *Manager) ShutdownWarm() {
-	m.warmMu.Lock()
-	defer m.warmMu.Unlock()
-	if m.warm != nil {
-		m.warm.close()
-		m.warm = nil
+// addProfileActive reports whether a live sign-in browser holds
+// the owner's profile. It takes addProfileMu itself; m.mu may be
+// held (Start calls it under m.mu — the two mutexes never nest the
+// other way round, so no deadlock).
+func (m *Manager) addProfileActive(owner string) bool {
+	if owner == "" {
+		return false
 	}
+	m.addProfileMu.Lock()
+	defer m.addProfileMu.Unlock()
+	return m.addProfileOwners[owner]
 }
 
 // cleanProfileOwner turns whatever owner tag a caller supplied into a safe
 // single directory name. Only [a-z0-9-_] survives, anything else collapses to
 // an underscore, so the value can be used as a path segment without escaping
-// <ProfileDir>. An empty owner (the historical default: nobody set it) keeps
-// the throwaway temp profile.
+// <ProfileDir>. An empty owner has no profile at all (there is no
+// throwaway temp profile any more): sessions for it fail fast with
+// ErrNoGoogleProfile.
 func (m *Manager) cleanProfileOwner(in string) string {
 	return strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
@@ -1152,18 +1078,6 @@ func NormalizeMeetURL(raw string) (string, error) {
 		q += "authuser=" + au
 	}
 	return out + q, nil
-}
-
-// tempProfileDir creates a per-session browser profile directory.
-func tempProfileDir() (string, error) {
-	base := strings.TrimSpace(os.Getenv("TELEMEETBOT_PROFILE_DIR"))
-	if base == "" {
-		base = os.TempDir()
-	}
-	if err := os.MkdirAll(filepath.Join(base, "telemeetbot"), 0o700); err != nil {
-		return "", err
-	}
-	return os.MkdirTemp(filepath.Join(base, "telemeetbot"), "profile-*")
 }
 
 // filepathIsAbs / filepathDir / filepathAbs are thin wrappers so the engine

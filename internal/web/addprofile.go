@@ -7,10 +7,14 @@
 // Telegram. The page shows the server Chromium's LIVE screen (screenshots
 // polled from the engine's dedicated sign-in browser) and forwards the
 // user's clicks/typing to it, so he signs into Google himself inside the
-// server's browser. The bot detects success by cookie presence (SID +
-// corroborator), exports the live session cookies into the existing
-// encrypted jar, closes the browser, kills the link and tells him in
-// Telegram who he signed in as.
+// server's browser — on his PERSISTENT profile, so the sign-in IS the
+// profile. The bot detects success by cookie presence (SID +
+// corroborator), closes the browser (the profile dir is kept),
+// kills the link and tells him in Telegram who he signed in as.
+// Nothing is exported: there is no cookie jar any more, and the sign-in
+// cannot be faked by a replay — the browser holds only what the user
+// typed into it. If the profile is already signed in when the link
+// opens, success is detected on the first poll.
 //
 // Security, non-negotiable:
 //   - Token: 128-bit crypto-random, hex in the URL; only its SHA-256 is
@@ -19,11 +23,12 @@
 //   - HTTPS only: plain HTTP (and a missing X-Forwarded-Proto: https
 //     behind the TLS-terminating proxy) is refused. The bot's own server
 //     listens on loopback; Caddy terminates TLS in front of it.
-//   - The live browser is destroyed when the flow ends for ANY reason.
+//   - The live browser is destroyed when the flow ends for ANY reason;
+//     the persistent profile directory is kept (it IS the sign-in).
 //   - Keystrokes, passwords and cookie VALUES are never logged: handlers
 //     log only the token-hash prefix, the event kind and (for typing) the
-//     character count. Cookie bytes travel only from the engine to the
-//     onCompleted callback, which stores them encrypted.
+//     character count. No cookie values ever leave the browser: there
+//     is no export, and onCompleted carries only the identity.
 //   - One active link per user at a time; per-user profile isolation is
 //     the engine's (one Chromium user-data-dir per Telegram user id).
 package web
@@ -70,7 +75,6 @@ type AddProfileSession interface {
 	TypeText(text string) error
 	PressKey(name string) error
 	CheckSignedIn() (AddProfileIdentity, error)
-	ExportCookies() ([]byte, error)
 	Close() error
 }
 
@@ -109,10 +113,11 @@ func NewEngineAddProfileBackend(mgr *engine.Manager) AddProfileBackend {
 	return engineBackend{mgr: mgr}
 }
 
-// AddProfileCompletedFunc runs when a sign-in succeeds: the caller stores
-// the exported cookies (encrypted jar) and notifies the user in
-// Telegram. Cookie VALUES are in cookies — store them, never log them.
-type AddProfileCompletedFunc func(userID int64, name, email string, cookies []byte)
+// AddProfileCompletedFunc runs when a sign-in succeeds: the caller
+// notifies the user in Telegram. Only the identity travels here —
+// the sign-in itself stays in the persistent profile on disk, and no
+// cookie values are ever exported or logged.
+type AddProfileCompletedFunc func(userID int64, name, email string)
 
 // AddProfileService owns the one-time links and their browsers.
 type AddProfileService struct {
@@ -320,11 +325,12 @@ func (s *AddProfileService) expire(hash, reason string) {
 }
 
 // checkCompletionLocked asks the live browser whether Google now holds a
-// session. On success it finalizes exactly once: export cookies, kill
-// the link, destroy the browser, notify via onCompleted (async — the
-// HTTP response must not wait on Telegram). Caller holds s.mu; the
-// browser calls happen under it, but CheckSignedIn/ExportCookies are
-// single cheap CDP round trips, not the screenshot stream.
+// session. On success it finalizes exactly once: kill the link, close
+// the browser (keeping the profile dir — the profile IS the sign-in),
+// notify via onCompleted (async — the HTTP response must not wait on
+// Telegram). Caller holds s.mu; the browser calls happen under it, but
+// CheckSignedIn is a single cheap CDP round trip, not the screenshot
+// stream.
 func (s *AddProfileService) checkCompletionLocked(tok *addProfileToken) (signedIn bool, name, email string) {
 	if !tok.started || tok.session == nil || tok.dead || tok.used {
 		return false, "", ""
@@ -337,20 +343,17 @@ func (s *AddProfileService) checkCompletionLocked(tok *addProfileToken) (signedI
 	if !ident.SignedIn {
 		return false, "", ""
 	}
-	// Finalize exactly once even if shot + status race. The export runs
-	// BEFORE the once, so a failed export does not consume the single
-	// finalization: the next poll retries while the browser stays alive.
-	cookies, err := tok.session.ExportCookies()
-	if err != nil {
-		s.log.Warnf("[PIPELINE:addprofile] link %s…: signed in but cookie export failed: %v", tok.hashPrefix, err)
-		return false, "", ""
-	}
+	// Finalize exactly once even if shot + status race. The sign-in
+	// lives in the persistent profile on disk: closing the browser
+	// (destroyLocked) is what commits it, and there is nothing to
+	// export — so there is no failure mode between detection and
+	// finalization any more.
 	tok.once.Do(func() {
 		tok.used = true
 		userID, name, email := tok.userID, ident.Name, ident.Email
 		s.destroyLocked(tok, "signed in")
-		s.log.Infof("[PIPELINE:addprofile] link %s…: user %d signed in (identity shown, cookie count withheld from logs)", tok.hashPrefix, userID)
-		go s.onCompleted(userID, name, email, cookies)
+		s.log.Infof("[PIPELINE:addprofile] link %s…: user %d signed in (identity shown, no cookies exported)", tok.hashPrefix, userID)
+		go s.onCompleted(userID, name, email)
 	})
 	return true, ident.Name, ident.Email
 }
