@@ -131,22 +131,27 @@ type Session struct {
 	// the session into an inconsistent state.
 	stopOnce sync.Once
 
-	mu       sync.RWMutex
-	state    string
-	detail   string
-	errMsg   string
-	paused   bool
-	muted    bool
-	volume   int
-	rate     float64
-	title    string
-	cur      float64
-	dur      float64
-	created  time.Time
-	joined   time.Time
-	ended    time.Time
-	mediaErr string
-	audioRep AudioTrackReport
+	mu     sync.RWMutex
+	state  string
+	detail string
+	errMsg string
+	paused bool
+	muted  bool
+	volume int
+	rate   float64
+	title  string
+	cur    float64
+	dur    float64
+	// lastGoodPos is the last position the watchdog saw on healthy CONTENT
+	// (never an ad slot, never a frozen player). A recovery reload resumes
+	// from here instead of restarting the video from the beginning.
+	// Guarded by mu.
+	lastGoodPos float64
+	created     time.Time
+	joined      time.Time
+	ended       time.Time
+	mediaErr    string
+	audioRep    AudioTrackReport
 
 	// seekMu serializes seek calls on one session: rapid button presses
 	// (and a seek racing a switch) must not interleave their
@@ -1408,6 +1413,9 @@ func (s *Session) watch() {
 	recoveries := 0
 	deadPolls := 0
 	stalled := 0
+	// healthGate is the two-consecutive-samples rule: one bad health read
+	// (an ad swap, a slow eval) must never cost a reload.
+	var healthGate mediaHealthGate
 	lastCur := -1.0
 	exhaustedLogged := false
 	// Publishing watchdog: Meet's DOM can claim a share while its outbound
@@ -1512,19 +1520,41 @@ func (s *Session) watch() {
 		if s.snapshotState() == StateStreaming && time.Since(lastMediaCheck) >= 10*time.Second {
 			lastMediaCheck = time.Now()
 			reason := ""
-			if stalled >= 3 {
-				reason = fmt.Sprintf("playback position frozen for %ds", stalled*2)
-			}
+			mediaBad := false
+			adPlaying := false
+			var healthState MediaState
 			if h, st2, _ := s.mediaHealth(); h != "" {
+				mediaBad = true
 				reason = h
 				if st2.Consent {
 					s.log.Warnf("[PIPELINE:recovery] session %s: consent wall mid-stream (%s): %s", s.ID, st2.Surface, st2.describe())
 				}
+			} else {
+				healthState = st2
+				adPlaying = st2.Ad
+				if adPlaying {
+					// The main video's position is frozen for the whole ad
+					// break by design; that is not a stall.
+					stalled = 0
+				}
 			}
-			switch {
-			case reason == "":
+			if reason == "" && stalled >= 3 && !adPlaying {
+				reason = fmt.Sprintf("playback position frozen for %ds", stalled*2)
+			}
+			// One bad sample never recovers on its own: an ad swap looks
+			// exactly like a dead player for one sample. A frozen position
+			// is already 3 samples confirmed, so it counts as bad at once.
+			verdict := healthGate.observe(mediaBad || reason != "", adPlaying)
+			if stalled >= 3 && !adPlaying {
+				verdict = healthBad
+			}
+			switch verdict {
+			case healthClean:
 				recoveries = 0
 				exhaustedLogged = false
+				// A clean sample is the only one that may move the resume
+				// point: positions read during an ad are the ad's timeline.
+				s.saveGoodPos(healthState.Current)
 				// Healthy again: whatever phase a previous failure recorded, a
 				// verified-healthy stream is not "failed" anymore. Restore the
 				// transport-truthful phase. (The phase was preserved across the
@@ -1538,39 +1568,47 @@ func (s *Session) watch() {
 						s.setPhase(PhaseBrowser, "", "playback recovered, playing the remote URL")
 					}
 				}
-			case recoveries >= maxMediaRecoveries:
-				if !exhaustedLogged {
-					exhaustedLogged = true
-					s.log.Errorf("[PIPELINE:recovery] session %s: %s; %d recovery attempts already failed — share left up, run `--media-probe <link>` for the media diagnostics", s.ID, reason, recoveries)
-					s.setDetail("[6/6] Media unhealthy: " + reason)
-					// Recovery is exhausted: the media is not playing and will
-					// not repair itself. Record the failure honestly, with a
-					// user message that says the meeting survives and what the
-					// user can still do.
-					s.setPhaseFailedWith("browser", PhaseFailed, classifyHealthCode(reason),
-						"The media stopped playing and automatic recovery couldn't fix it. The meeting is still live — use 🔀 Switch media to try another link.",
-						"recovery exhausted: "+reason)
-				}
-			case time.Since(lastRecovery) >= 20*time.Second:
-				recoveries++
-				lastRecovery = time.Now()
-				stalled = 0
-				// A recovery attempt is in flight: record it so the card can
-				// say "recovering" instead of hiding the outage, and so a
-				// user who sees a frozen stream knows the engine is on it.
-				// The previous phase's reason is kept in the detail so the
-				// operator log retains what is being recovered from.
-				prevDetail := s.PhaseDetailReason()
-				s.setPhase(PhaseRecovering, "The media hiccuped — repairing playback without leaving the meeting…", "recovering: "+reason+"; was: "+prevDetail)
-				if rerr := s.recoverMedia(reason); rerr != nil {
-					s.log.Errorf("[PIPELINE:recovery] session %s: attempt %d failed: %v", s.ID, recoveries, rerr)
-					s.setDetail("[6/6] Media recovery failed: " + rerr.Error())
-					// This attempt failed but more are allowed: keep the
-					// recovering phase (the engine is still trying) and give
-					// the user the reason this attempt lost.
-					s.setPhase(PhaseRecovering, "The media hiccuped — still trying to repair playback…", "recovery attempt "+fmt.Sprint(recoveries)+" failed: "+rerr.Error())
-				} else {
-					lastCur = -1
+			case healthAd:
+				// Healthy only because an ad is playing: wait it out. The
+				// recovery counter is deliberately NOT reset — a recovery
+				// that lands on an ad must not buy a fresh budget.
+			case healthUnconfirmed:
+				s.log.Debugf("[PIPELINE:recovery] session %s: first bad sample (%s); waiting for confirmation before recovering", s.ID, reason)
+			case healthBad:
+				if recoveries >= maxMediaRecoveries {
+					if !exhaustedLogged {
+						exhaustedLogged = true
+						s.log.Errorf("[PIPELINE:recovery] session %s: %s; %d recovery attempts already failed — share left up, run `--media-probe <link>` for the media diagnostics", s.ID, reason, recoveries)
+						s.setDetail("[6/6] Media unhealthy: " + reason)
+						// Recovery is exhausted: the media is not playing and will
+						// not repair itself. Record the failure honestly, with a
+						// user message that says the meeting survives and what the
+						// user can still do.
+						s.setPhaseFailedWith("browser", PhaseFailed, classifyHealthCode(reason),
+							"The media stopped playing and automatic recovery couldn't fix it. The meeting is still live — use 🔀 Switch media to try another link.",
+							"recovery exhausted: "+reason)
+					}
+				} else if time.Since(lastRecovery) >= 20*time.Second {
+					recoveries++
+					lastRecovery = time.Now()
+					stalled = 0
+					// A recovery attempt is in flight: record it so the card can
+					// say "recovering" instead of hiding the outage, and so a
+					// user who sees a frozen stream knows the engine is on it.
+					// The previous phase's reason is kept in the detail so the
+					// operator log retains what is being recovered from.
+					prevDetail := s.PhaseDetailReason()
+					s.setPhase(PhaseRecovering, "The media hiccuped — repairing playback without leaving the meeting…", "recovering: "+reason+"; was: "+prevDetail)
+					if rerr := s.recoverMedia(reason); rerr != nil {
+						s.log.Errorf("[PIPELINE:recovery] session %s: attempt %d failed: %v", s.ID, recoveries, rerr)
+						s.setDetail("[6/6] Media recovery failed: " + rerr.Error())
+						// This attempt failed but more are allowed: keep the
+						// recovering phase (the engine is still trying) and give
+						// the user the reason this attempt lost.
+						s.setPhase(PhaseRecovering, "The media hiccuped — still trying to repair playback…", "recovery attempt "+fmt.Sprint(recoveries)+" failed: "+rerr.Error())
+					} else {
+						lastCur = -1
+					}
 				}
 			}
 		}
@@ -2476,7 +2514,20 @@ func (s *Session) playMedia() error {
 		}
 		s.mu.Unlock()
 	}
-	rep, err := ensurePlayback(media, s.log, 1.0, 20*time.Second)
+	// YouTube keeps its own persisted volume per profile and the bot never
+	// set it, so a stream could start quiet for no visible reason. Set it
+	// explicitly to full and log what the player reports back.
+	if s.MediaKind == MediaYouTube {
+		if vst, verr := s.mediaAction("volume", 100); verr != nil {
+			s.log.Warnf("[PIPELINE:playback] session %s: could not set YouTube volume to 100: %v", s.ID, verr)
+		} else {
+			s.mu.Lock()
+			s.volume = int(vst.Volume*100 + 0.5)
+			s.mu.Unlock()
+			s.log.Infof("[PIPELINE:playback] session %s: YouTube volume set to 100 (player reports %d%%)", s.ID, int(vst.Volume*100+0.5))
+		}
+	}
+	rep, err := ensurePlayback(media, s.log, 1.0, 20*time.Second, false)
 	s.mu.Lock()
 	s.cur, s.dur, s.paused = rep.Current, rep.Duration, rep.Paused
 	s.mediaErr = rep.DrawErr
@@ -2610,7 +2661,7 @@ func (s *Session) RestartMedia() error {
 		return errors.New("media page is not available")
 	}
 	s.setState(StateJoining, "restarting media")
-	if err := s.reopenMedia(); err != nil {
+	if err := s.reopenMedia(false); err != nil {
 		return err
 	}
 	if err := s.playMedia(); err != nil {
@@ -2620,16 +2671,60 @@ func (s *Session) RestartMedia() error {
 	return nil
 }
 
-// reopenMedia navigates the media tab again.
-func (s *Session) reopenMedia() error {
+// resumePos is the position a recovery reload should resume from: the last
+// known-good content position, falling back to the last observed position
+// when no clean sample was ever recorded.
+func (s *Session) resumePos() float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastGoodPos > 0 {
+		return s.lastGoodPos
+	}
+	return s.cur
+}
+
+// saveGoodPos records a position observed on healthy content. Positions read
+// while an ad owns the player are the ad's timeline, not the video's, and
+// must never become the resume point.
+func (s *Session) saveGoodPos(pos float64) {
+	if pos <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.lastGoodPos = pos
+	s.mu.Unlock()
+}
+
+// reopenMedia navigates the media tab again. With resume=true it seeks back
+// to the last known-good position (a couple of seconds earlier, so the
+// participant rejoins mid-sentence instead of mid-word) once the tab is
+// ready again; a restart from the beginning passes resume=false. A refused
+// seek (live source, unseekable player) or an ad playing after the reload
+// only warns — the recovery still counts, the video just starts earlier.
+func (s *Session) reopenMedia(resume bool) error {
 	media := s.mediaTab()
 	if media == nil {
 		return errors.New("media page is not available")
 	}
+	saved := s.resumePos()
 	if err := s.navigateMediaTab(media, s.MediaURL, s.MediaKind); err != nil {
 		return err
 	}
-	return s.prepareMedia(media)
+	if err := s.prepareMedia(media); err != nil {
+		return err
+	}
+	if resume && saved > 2 {
+		if s.adPlaying() {
+			s.log.Infof("[PIPELINE:recovery] session %s: resume seek deferred — an ad is playing after the reload (was at %.1fs)", s.ID, saved)
+		} else if rep, err := s.SeekTo(saved - 2); err != nil {
+			s.log.Warnf("[PIPELINE:recovery] session %s: resume seek to %.1fs failed: %v (playing from the start instead)", s.ID, saved-2, err)
+		} else if rep.OK {
+			s.log.Infof("[PIPELINE:recovery] session %s: resumed at %.1fs (was at %.1fs before the reload)", s.ID, rep.After, saved)
+		} else {
+			s.log.Warnf("[PIPELINE:recovery] session %s: resume seek to %.1fs refused: %s", s.ID, saved-2, rep.Error)
+		}
+	}
+	return nil
 }
 
 // navigateMediaTab points the existing media tab at target. The share follows

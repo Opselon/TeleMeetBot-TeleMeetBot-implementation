@@ -198,7 +198,7 @@ func ProbeMediaWithLang(ctx context.Context, browserCfg BrowserConfig, link stri
 		rep.OverlayFree = fit.OverlayFree
 		log.Infof("[PIPELINE:media-probe] surface %s", fit.describe())
 	}
-	if st, err := waitMediaReady(p, log, 30*time.Second); err != nil {
+	if st, err := waitMediaReady(p, log, 30*time.Second, false); err != nil {
 		rep.Verdict = err.Error()
 		log.Warnf("[PIPELINE:media-probe] not ready: %v", err)
 	} else {
@@ -281,7 +281,7 @@ func ProbeMediaWithLang(ctx context.Context, browserCfg BrowserConfig, link stri
 	if _, err := p.Timeout(6 * time.Second).Eval(mediaControlJS("unmute", 0)); err != nil {
 		log.Debugf("media probe: unmute failed: %v", err)
 	}
-	if ver, err := ensurePlayback(p, log, 1.0, 12*time.Second); err != nil {
+	if ver, err := ensurePlayback(p, log, 1.0, 12*time.Second, false); err != nil {
 		rep.Verification = err.Error()
 		if rep.PageProblem == "" {
 			rep.PageProblem = strings.TrimSpace(ver.Problem)

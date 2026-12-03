@@ -118,6 +118,14 @@ type MeetPublishStats struct {
 	InFPS      float64 `json:"inFps"`
 	Console    string  `json:"console"`
 	Error      string  `json:"error"`
+	// Audio rows: the capture's audio leg was a blind spot (video-only
+	// diagnostics) while the "muffled" report was being chased. These are
+	// the same RTCStats shapes as the video rows, for the audio kind.
+	AudioDisplay    string  `json:"audioDisplay"`   // "none" | "no audio track" | "live 48000Hz x2 | label=…"
+	AudioBytesSent  float64 `json:"audioBytesSent"` // audio bytes Meet pushed to the SFU
+	AudioBitsPerSec float64 `json:"audioBitsPerSec"`
+	AudioCodec      string  `json:"audioCodec"` // e.g. "audio/opus"
+	AudioLevel      float64 `json:"audioLevel"` // media-source audioLevel (0..1)
 }
 
 // meetPublishStatsJS reads the hook state plus fresh RTCStats from every
@@ -126,7 +134,8 @@ func meetPublishStatsJS() string {
 	return `() => (async () => {
   const out = {present: false, pcs: 0, display: "none", srcFrames: 0, senders: 0, trackState: "",
     encFrames: 0, bytesSent: 0, quality: "", encoder: "", keyFrames: 0, encWidth: 0, encHeight: 0,
-    inVideo: 0, console: (window.__tmConsole || []).slice(-6).join(" | "), error: window.__tmHookError || ""};
+    inVideo: 0, console: (window.__tmConsole || []).slice(-6).join(" | "), error: window.__tmHookError || "",
+    audioDisplay: "none", audioBytesSent: 0, audioCodec: "", audioLevel: 0};
   try {
     const body = (((document.body || {}).innerText) || "").toLowerCase();
     out.present = /you are presenting|you're presenting|stop presenting|you are sharing|stop sharing|is presenting|presentation/.test(body) ||
@@ -140,6 +149,17 @@ func meetPublishStatsJS() string {
         out.display = "live " + (s.width || 0) + "x" + (s.height || 0) + "@" + (s.frameRate || 0) + " state=" + track.readyState + " muted=" + !!track.muted + " label=" + (track.label || "");
       } else {
         out.display = "no video track";
+      }
+      // The audio leg of the same captured stream: what Meet actually got
+      // from getDisplayMedia (the "Tab audio" track) and its settings. A
+      // missing audio track here is the difference between "Meet never got
+      // audio" and "audio is flowing but sounds wrong".
+      const atrack = disp.getAudioTracks()[0];
+      if (atrack) {
+        const as = atrack.getSettings ? (atrack.getSettings() || {}) : {};
+        out.audioDisplay = "live " + (as.sampleRate || 0) + "Hz x" + (as.channelCount || 0) + " state=" + atrack.readyState + " muted=" + !!atrack.muted + " label=" + (atrack.label || "");
+      } else {
+        out.audioDisplay = "no audio track";
       }
     }
     const pcs = window.__tmPCs || [];
@@ -156,6 +176,10 @@ func meetPublishStatsJS() string {
       const senderId = sender.mid || "";
       let report = null;
       try { report = await pc.getStats(); } catch (e) { continue; }
+      // Codec rows can arrive after the outbound-rtp rows that reference
+      // them, so collect the mime types first.
+      const codecs = {};
+      report.forEach(r => { if (r.type === "codec" && r.id) codecs[r.id] = r.mimeType || ""; });
       report.forEach(r => {
         if (r.type === "outbound-rtp" && r.kind === "video") {
           // Match the section to our sender when the stats expose a link.
@@ -167,6 +191,13 @@ func meetPublishStatsJS() string {
           if (r.encoderImplementation) out.encoder = r.encoderImplementation;
           if (r.frameWidth) out.encWidth = r.frameWidth;
           if (r.frameHeight) out.encHeight = r.frameHeight;
+        }
+        if (r.type === "outbound-rtp" && r.kind === "audio") {
+          out.audioBytesSent += r.bytesSent || 0;
+          if (r.codecId && codecs[r.codecId]) out.audioCodec = codecs[r.codecId];
+        }
+        if (r.type === "media-source" && r.kind === "audio") {
+          if (typeof r.audioLevel === "number") out.audioLevel = Math.max(out.audioLevel, r.audioLevel);
         }
         if (r.type === "inbound-rtp" && r.kind === "video") {
           out.inVideo += r.framesReceived || 0;
@@ -183,12 +214,13 @@ func meetPublishStatsJS() string {
 // publishTracker keeps the previous sample so the log can show rates instead of
 // monotonic counters (a stalled counter is invisible in a single reading).
 type publishTracker struct {
-	mu  sync.Mutex
-	at  time.Time
-	src float64
-	enc float64
-	byt float64
-	in  float64
+	mu   sync.Mutex
+	at   time.Time
+	src  float64
+	enc  float64
+	byt  float64
+	in   float64
+	abyt float64 // audio bytes sent, for the audio bitrate
 }
 
 // logMeetPublish samples Meet's publication pipeline and logs a structured line.
@@ -213,7 +245,7 @@ func (s *Session) logMeetPublish() string {
 
 	now := time.Now()
 	s.pub.mu.Lock()
-	var dSrc, dEnc, dByt, dIn float64
+	var dSrc, dEnc, dByt, dIn, dAByt float64
 	first := s.pub.at.IsZero()
 	if !first {
 		el := now.Sub(s.pub.at).Seconds()
@@ -222,14 +254,17 @@ func (s *Session) logMeetPublish() string {
 			dEnc = (st.EncFrames - s.pub.enc) / el
 			dByt = (st.BytesSent - s.pub.byt) / el
 			dIn = (st.InVideo - s.pub.in) / el
+			dAByt = (st.AudioBytesSent - s.pub.abyt) / el
 		}
 	}
-	s.pub.at, s.pub.src, s.pub.enc, s.pub.byt, s.pub.in = now, st.SrcFrames, st.EncFrames, st.BytesSent, st.InVideo
+	s.pub.at, s.pub.src, s.pub.enc, s.pub.byt, s.pub.in, s.pub.abyt = now, st.SrcFrames, st.EncFrames, st.BytesSent, st.InVideo, st.AudioBytesSent
 	s.pub.mu.Unlock()
+	st.AudioBitsPerSec = dAByt * 8
 
-	s.log.Infof("[PIPELINE:publish] session %s: meet pcs=%d present=%t display=%q srcFrames=%.0f(%.1f/s) senders=%d track=%q encFrames=%.0f(%.1f/s) sentKBps=%.1f key=%0.0f enc=%s quality=%s inVideo=%.1f/s",
+	s.log.Infof("[PIPELINE:publish] session %s: meet pcs=%d present=%t display=%q srcFrames=%.0f(%.1f/s) senders=%d track=%q encFrames=%.0f(%.1f/s) sentKBps=%.1f key=%0.0f enc=%s quality=%s inVideo=%.1f/s audio=%q audioKBps=%.1f codec=%q level=%.2f",
 		s.ID, st.PCs, st.Present, st.Display, st.SrcFrames, dSrc, st.Senders, st.TrackState,
-		st.EncFrames, dEnc, dByt/1024, st.KeyFrames, st.Encoder, st.Quality, dIn)
+		st.EncFrames, dEnc, dByt/1024, st.KeyFrames, st.Encoder, st.Quality, dIn,
+		st.AudioDisplay, dAByt/1024, st.AudioCodec, st.AudioLevel)
 	if st.Console != "" {
 		s.log.Debugf("[PIPELINE:publish] session %s: meet console: %s", s.ID, st.Console)
 	}

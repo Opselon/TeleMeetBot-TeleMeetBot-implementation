@@ -230,10 +230,13 @@ func playbackSampleJS() string {
   const out = {cur: 0, dur: 0, paused: true, muted: true, ready: 0, w: 0, h: 0,
                r: 0, g: 0, b: 0, painted: false, drawErr: "", elementErr: "",
                src: "", title: "", videos: 0, consent: false, surface: "", playerState: -1,
-               problem: "", url: location.href};
+               problem: "", url: location.href, ad: false};
   const surfaces = consentSurfaces();
   out.consent = onConsentHost() || surfaces.length > 0;
   out.surface = surfaces.length ? surfaces[0] : (onConsentHost() ? "consent-host" : "");
+  // Same ad marker as readyStateJS: an ad's pixels advancing are not the
+  // content advancing, and must never verify a recovery.
+  try { out.ad = !!document.querySelector(".ytp-ad-player-overlay, .ytp-ad-module, .ytp-ad-skip-button, .ytp-ad-skip-button-enabled"); } catch (e) {}
 
   const items = [];
   const walk = (doc, depth) => {
@@ -329,6 +332,8 @@ type PlaybackSample struct {
 	PlayerState int     `json:"playerState"`
 	Problem     string  `json:"problem"`
 	URL         string  `json:"url"`
+	// Ad reports a YouTube ad surface on the page at sample time.
+	Ad bool `json:"ad"`
 }
 
 // IsBlack reports a frame with (almost) no light at all.
@@ -365,6 +370,9 @@ type PlaybackReport struct {
 	Problem     string  `json:"problem"`
 	URL         string  `json:"url"`
 	Title       string  `json:"title"`
+	// Ad is true when the last sample saw a YouTube ad surface: the report
+	// then describes the ad, not the content.
+	Ad bool `json:"ad"`
 }
 
 // describe renders the report for logs and error messages.
@@ -389,6 +397,8 @@ func (r PlaybackReport) failure(stage string) error {
 	switch {
 	case r.Consent:
 		why = append(why, fmt.Sprintf("a consent wall is on screen (surface=%q) — the share is showing the dialog, not the video", r.Surface))
+	case r.Ad:
+		why = append(why, "an ad kept playing for the whole verification window — the content never started")
 	case r.Samples == 0:
 		why = append(why, "no readable sample came back from the media tab (page busy, crashed or detached)")
 	case r.Green:
@@ -441,12 +451,17 @@ type MediaState struct {
 	ViewportW   int     `json:"vw"`
 	ViewportH   int     `json:"vh"`
 	TopTag      string  `json:"topTag"`
+	// Ad reports a YouTube ad surface on the page (ad overlay / skip control).
+	// It is the cheap in-sample signal; probeAdSkip is the authoritative one.
+	// An ad swap looks exactly like a dead player (readyState=0, dur=0), so
+	// every readiness verdict must see this flag before declaring unhealth.
+	Ad bool `json:"ad"`
 }
 
 // describe renders the state for logs and errors.
 func (m MediaState) describe() string {
-	return fmt.Sprintf("url=%s videos=%d ready=%d dur=%.2fs paused=%t playerState=%d consent=%t surface=%q viewport=%dx%d top=%q problem=%q title=%q",
-		m.URL, m.Videos, m.Ready, m.Duration, m.Paused, m.PlayerState, m.Consent, m.Surface,
+	return fmt.Sprintf("url=%s videos=%d ready=%d dur=%.2fs paused=%t playerState=%d ad=%t consent=%t surface=%q viewport=%dx%d top=%q problem=%q title=%q",
+		m.URL, m.Videos, m.Ready, m.Duration, m.Paused, m.PlayerState, m.Ad, m.Consent, m.Surface,
 		m.ViewportW, m.ViewportH, m.TopTag, truncateStr(m.Problem, 80), truncateStr(m.Title, 60))
 }
 
@@ -456,10 +471,15 @@ func readyStateJS() string {
 	return "() => {\n" + consentPreludeJS() + `
   const out = {consent: false, surface: "", url: location.href, title: String(document.title || "").slice(0, 120),
                videos: 0, ready: 0, dur: 0, cur: 0, paused: true, w: 0, h: 0, playerState: -1,
-               problem: "", vw: innerWidth, vh: innerHeight, topTag: ""};
+               problem: "", vw: innerWidth, vh: innerHeight, topTag: "", ad: false};
   const surfaces = consentSurfaces();
   out.consent = onConsentHost() || surfaces.length > 0;
   out.surface = surfaces.length ? surfaces[0] : (onConsentHost() ? "consent-host" : "");
+  // A YouTube ad break swaps the video element for the ad slot (readyState 0,
+  // dur 0, playerState -1) — indistinguishable from a dead player without
+  // this marker. The overlay / skip-control classes are the ad signal; the
+  // skip-button probe (probeAdSkip) is the authoritative check.
+  try { out.ad = !!document.querySelector(".ytp-ad-player-overlay, .ytp-ad-module, .ytp-ad-skip-button, .ytp-ad-skip-button-enabled"); } catch (e) {}
   const vids = Array.from(document.querySelectorAll('video'));
   out.videos = vids.length;
   let best = null, bestScore = -1;
@@ -512,7 +532,12 @@ func readMediaState(p *rod.Page) (MediaState, error) {
 // waitMediaReady waits until the video page is really playable: consent cleared,
 // a media element with metadata and enough buffered data. It dismisses any wall
 // that appears while waiting instead of failing the session on it.
-func waitMediaReady(p *rod.Page, log Logger, timeout time.Duration) (MediaState, error) {
+//
+// adAware (recovery path only) means an ad playing on the tab is NOT
+// readiness: a reload that lands on a pre-roll must wait the ad out instead
+// of declaring the recovery a success. The initial prepare path passes false
+// so a session starting behind a pre-roll still starts.
+func waitMediaReady(p *rod.Page, log Logger, timeout time.Duration, adAware bool) (MediaState, error) {
 	if log == nil {
 		log = noopLogger{}
 	}
@@ -525,6 +550,8 @@ func waitMediaReady(p *rod.Page, log Logger, timeout time.Duration) (MediaState,
 	walls := 0
 	found := false
 	var readySince time.Time
+	adLogged := false
+	adSeen := false
 	for time.Now().Before(deadline) {
 		st, err := readMediaState(p)
 		if err != nil {
@@ -533,6 +560,18 @@ func waitMediaReady(p *rod.Page, log Logger, timeout time.Duration) (MediaState,
 			continue
 		}
 		last = st
+		if adAware && st.Ad {
+			adSeen = true
+			// An ad is not the content: never let the settle window
+			// complete while the ad slot owns the player.
+			readySince = time.Time{}
+			if !adLogged {
+				adLogged = true
+				log.Infof("[PIPELINE:media] ad playing while waiting for the media to be ready; waiting it out instead of accepting it")
+			}
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
 		if st.Consent {
 			walls++
 			if walls > 4 {
@@ -584,6 +623,9 @@ func waitMediaReady(p *rod.Page, log Logger, timeout time.Duration) (MediaState,
 	if lastErr != nil {
 		return last, fmt.Errorf("video page never became ready within %s (%v): %s", timeout, lastErr, last.describe())
 	}
+	if adSeen {
+		return last, fmt.Errorf("an ad kept playing for the whole %s wait: %s", timeout, last.describe())
+	}
 	if last.Videos == 0 {
 		return last, fmt.Errorf("no video element appeared within %s: %s (%s)", timeout, last.describe(), errHelpURL)
 	}
@@ -600,7 +642,13 @@ func pressPlay(p *rod.Page) {
 // ensurePlayback starts playback and verifies it with real frames: the position
 // must advance AND the sampled pixels must be neither black nor green. Anything
 // less is reported with the numbers needed to fix it.
-func ensurePlayback(p *rod.Page, log Logger, minAdvance float64, timeout time.Duration) (PlaybackReport, error) {
+//
+// adAware (recovery path only) means ad playback is NOT verification: an ad's
+// position advances and its pixels are real, so accepting them would call a
+// reload that landed on a pre-roll "recovered". While an ad plays the sample
+// window restarts, exactly like a consent wall. The initial play path passes
+// false so a session starting behind a pre-roll still starts.
+func ensurePlayback(p *rod.Page, log Logger, minAdvance float64, timeout time.Duration, adAware bool) (PlaybackReport, error) {
 	if log == nil {
 		log = noopLogger{}
 	}
@@ -617,6 +665,7 @@ func ensurePlayback(p *rod.Page, log Logger, minAdvance float64, timeout time.Du
 	var samples []PlaybackSample
 	plays := 1
 	extensions := 0
+	adLogged := false
 	for time.Now().Before(deadline) {
 		s, err := readPlaybackSample(p)
 		if err != nil {
@@ -636,6 +685,25 @@ func ensurePlayback(p *rod.Page, log Logger, minAdvance float64, timeout time.Du
 				deadline = time.Now().Add(timeout)
 			}
 			pressPlay(p)
+			continue
+		}
+		if adAware && s.Ad {
+			// An ad is playing, not the content: its advancing position and
+			// real pixels would otherwise verify a recovery that landed on
+			// a pre-roll. Drop the ad samples (the baseline they set is the
+			// ad's timeline, not the video's) and wait for the content.
+			if !adLogged {
+				adLogged = true
+				log.Infof("[PIPELINE:playback] ad playing during playback verification; waiting it out instead of accepting it")
+			}
+			first = -1
+			samples = nil
+			rep.Ad = true
+			if extensions < 2 {
+				extensions++
+				deadline = time.Now().Add(timeout)
+			}
+			time.Sleep(700 * time.Millisecond)
 			continue
 		}
 		samples = append(samples, s)
@@ -687,6 +755,7 @@ func ensurePlayback(p *rod.Page, log Logger, minAdvance float64, timeout time.Du
 		rep.Black, rep.Green = s.IsBlack(), s.IsGreen()
 		rep.Consent, rep.Surface, rep.DrawErr, rep.Problem = s.Consent, s.Surface, s.DrawErr, s.Problem
 		rep.PlayerState, rep.URL, rep.Title = s.PlayerState, s.URL, s.Title
+		rep.Ad = s.Ad
 	}
 	rep.Progressed = rep.Advance >= minAdvance
 	if rep.Progressed && !rep.Paused && rep.Ready >= 2 && !rep.Green {
@@ -715,7 +784,7 @@ func (s *Session) prepareMedia(p *rod.Page) error {
 			s.log.Warnf("[PIPELINE:media] an element still covers the video centre (top=%q)", fit.TopTag)
 		}
 	}
-	st, err := waitMediaReady(p, s.log, 35*time.Second)
+	st, err := waitMediaReady(p, s.log, 35*time.Second, false)
 	if err != nil {
 		if prob := s.playerProblem(); prob != "" {
 			return fmt.Errorf("media unavailable: %s (%s)", prob, err)
@@ -755,7 +824,7 @@ func (s *Session) verifyPlayback() (PlaybackReport, error) {
 	if media == nil {
 		return PlaybackReport{}, errors.New("media page is not available")
 	}
-	rep, err := ensurePlayback(media, s.log, 1.0, 15*time.Second)
+	rep, err := ensurePlayback(media, s.log, 1.0, 15*time.Second, false)
 	if err != nil {
 		return rep, err
 	}
@@ -773,6 +842,13 @@ func (s *Session) verifyPlayback() (PlaybackReport, error) {
 
 // mediaHealth reports why the media tab is unhealthy ("" when it is fine). It
 // reads the tab once, so the streaming watchdog can poll it cheaply.
+//
+// An ad break is NOT unhealth: YouTube swaps the video element for the ad
+// slot (readyState 0, dur 0, playerState -1), which reads exactly like a dead
+// player. When the authoritative ad probe says an ad is playing, the tab is
+// healthy-but-in-ad (MediaState.Ad set) and the watchdog waits it out instead
+// of reloading the tab into a fresh pre-roll — the loop that restarted the
+// video every ~30s. A failed probe degrades to the in-sample Ad marker.
 func (s *Session) mediaHealth() (string, MediaState, error) {
 	media := s.mediaTab()
 	if media == nil {
@@ -781,6 +857,16 @@ func (s *Session) mediaHealth() (string, MediaState, error) {
 	st, err := readMediaState(media)
 	if err != nil {
 		return "cannot read the media tab", MediaState{}, err
+	}
+	if s.MediaKind == MediaYouTube {
+		if rep, err := probeAdSkip(media); err != nil {
+			s.log.Debugf("[PIPELINE:adskip] session %s: health probe: %v", s.ID, err)
+		} else if rep.Ad {
+			st.Ad = true
+		}
+	}
+	if st.Ad {
+		return "", st, nil
 	}
 	switch {
 	case st.Consent:
@@ -801,10 +887,126 @@ func (s *Session) mediaHealth() (string, MediaState, error) {
 	return "", st, nil
 }
 
+// adPlaying reports whether a YouTube ad is currently playing on the media
+// tab. Non-YouTube tabs never have ads; a failed probe reads as "no ad" so a
+// wedged probe can never block a recovery that has nothing to wait out.
+func (s *Session) adPlaying() bool {
+	if s.MediaKind != MediaYouTube {
+		return false
+	}
+	media := s.mediaTab()
+	if media == nil {
+		return false
+	}
+	rep, err := probeAdSkip(media)
+	if err != nil {
+		s.log.Debugf("[PIPELINE:adskip] session %s: ad probe: %v", s.ID, err)
+		return false
+	}
+	return rep.Ad
+}
+
+// mediaHealthGate turns consecutive media-check samples into a recovery
+// decision. One bad sample never triggers a recovery: an ad swap, a slow eval
+// or a single frozen tick all look like a dead player for exactly one sample,
+// and reloading on any of them restarts the video for nothing. Two
+// consecutive bad samples (the watchdog samples >= 2s apart) do trigger.
+//
+// A healthy sample that is only healthy because an ad is playing never
+// resets the failure counter: recoveries that keep landing on ads must still
+// exhaust instead of resetting the budget on every pre-roll.
+type mediaHealthGate struct {
+	badStreak int
+}
+
+// healthVerdict is one media-check sample's decision.
+type healthVerdict int
+
+const (
+	// healthClean: real content, healthy. Reset the counters.
+	healthClean healthVerdict = iota
+	// healthAd: healthy only because an ad is playing. Wait it out; do not
+	// reset the failure counter.
+	healthAd
+	// healthUnconfirmed: one bad sample. Wait for the next before acting.
+	healthUnconfirmed
+	// healthBad: two consecutive bad samples. Recover.
+	healthBad
+)
+
+// observe folds one sample into the gate. healthy=false means mediaHealth
+// reported a problem; ad=true means the sample was healthy only because an
+// ad is playing.
+func (g *mediaHealthGate) observe(healthy bool, ad bool) healthVerdict {
+	if healthy {
+		if ad {
+			return healthAd
+		}
+		g.badStreak = 0
+		return healthClean
+	}
+	g.badStreak++
+	if g.badStreak < 2 {
+		return healthUnconfirmed
+	}
+	return healthBad
+}
+
+// adWaitOutTimeout bounds waiting out a non-skippable ad pod during recovery:
+// a pod is normally 15-30s, a stacked pod can reach ~90s. Past that the
+// recovery gives up WITHOUT reloading — reloading into a fresh pre-roll is
+// what the loop did, and a longer wait would stall the watchdog.
+const adWaitOutTimeout = 90 * time.Second
+
+// adWaitOutPoll is how often recovery re-probes for the end of an ad.
+const adWaitOutPoll = 2 * time.Second
+
+// waitOutAd polls the ad probe until no ad is playing or the timeout lapses.
+// It returns true when the ad ended (the tab may be healthy again) and false
+// when the ad outlasted the wait.
+func (s *Session) waitOutAd(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !s.adPlaying() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		if s.ctx != nil {
+			select {
+			case <-s.ctx.Done():
+				return false
+			case <-time.After(adWaitOutPoll):
+			}
+		} else {
+			time.Sleep(adWaitOutPoll)
+		}
+	}
+}
+
+// activateMediaTab brings the media tab to the front. The Meet tab steals
+// focus after the join (it is activated once in openMedia), and YouTube
+// throttles background tabs — a recovery that never re-activates the media
+// tab can wait on a player Kevlar paused. activateMeetTab (meetctl.go) is
+// the mirror image, used to hand focus back after the recovery.
+func (s *Session) activateMediaTab() {
+	if media := s.mediaTab(); media != nil {
+		if _, err := media.Activate(); err != nil {
+			s.log.Debugf("[PIPELINE:recovery] activate media tab: %v", err)
+		}
+	}
+}
+
 // recoverMedia repairs the media tab while the Meet share keeps running. It
 // never re-clicks Share Screen and never replaces the tab: getDisplayMedia is
 // bound to this tab, so clearing the wall / re-fitting / replaying is invisible
 // to participants apart from the video coming back.
+//
+// An ad is never a reason to reload: a non-skippable ad is waited out (the
+// share shows the ad, then the content resumes where it was), and a recovery
+// that lands on an ad is not counted as recovered — waitMediaReady and
+// ensurePlayback both refuse ad playback as success.
 func (s *Session) recoverMedia(reason string) error {
 	media := s.mediaTab()
 	if media == nil {
@@ -812,18 +1014,31 @@ func (s *Session) recoverMedia(reason string) error {
 	}
 	s.log.Warnf("[PIPELINE:recovery] media tab unhealthy (%s); recovering without touching the share", reason)
 	s.setDetail("[6/6] Recovering media: " + reason)
+	s.activateMediaTab()
 
 	// A mid-roll ad can be the actual reason the tab looks unhealthy: a playing
 	// ad freezes the media position while still painting. Pressing YouTube's own
 	// skip button (only when it is available) is strictly cheaper than a refit
 	// or a reload, so it goes first and never blocks recovery on failure.
+	// A non-skippable ad is waited out instead: reloading now would restart
+	// the video into a fresh pre-roll ad pod and loop forever.
 	if s.MediaKind == MediaYouTube {
 		if rep, err := s.skipAdsOnce(); err != nil {
 			s.log.Debugf("[PIPELINE:adskip] session %s: recovery scan: %v", s.ID, err)
 		} else if rep.Skipped {
 			s.log.Infof("[PIPELINE:adskip] session %s: skipped a YouTube ad during recovery (%s)", s.ID, rep.describe())
 		} else if rep.AdPlaying {
-			s.log.Infof("[PIPELINE:adskip] session %s: ad playing during recovery, no usable skip button (%s)", s.ID, rep.Reason)
+			s.log.Infof("[PIPELINE:adskip] session %s: ad playing during recovery, no usable skip button (%s) — waiting it out", s.ID, rep.Reason)
+			if !s.waitOutAd(adWaitOutTimeout) {
+				return errors.New("non-skippable ad still playing after 90s; not reloading the media tab")
+			}
+			if h, _, _ := s.mediaHealth(); h == "" {
+				s.log.Infof("[PIPELINE:recovery] ad ended and the media tab is healthy again; no reload needed")
+				s.setDetail("[6/6] Streaming live")
+				s.activateMeetTab()
+				return nil
+			}
+			s.log.Infof("[PIPELINE:recovery] ad ended but the media tab is still unhealthy; continuing with the repair")
 		}
 	}
 
@@ -839,9 +1054,15 @@ func (s *Session) recoverMedia(reason string) error {
 		s.log.Infof("[PIPELINE:recovery] surface refitted: %s", fit.describe())
 	}
 
-	if _, err := waitMediaReady(media, s.log, 20*time.Second); err != nil {
+	if _, err := waitMediaReady(media, s.log, 20*time.Second, true); err != nil {
+		if s.adPlaying() {
+			// An ad started mid-recovery: reloading now would trade the ad
+			// for a fresh pre-roll. Leave the tab alone; the watchdog will
+			// retry once the ad has played out.
+			return fmt.Errorf("ad started during recovery (%v); not reloading the media tab", err)
+		}
 		s.log.Warnf("[PIPELINE:recovery] video not ready (%v); reloading the media tab (the share follows the tab)", err)
-		if rerr := s.reopenMedia(); rerr != nil {
+		if rerr := s.reopenMedia(true); rerr != nil {
 			return fmt.Errorf("recover media: %w (reload also failed: %v)", err, rerr)
 		}
 	} else {
@@ -860,7 +1081,7 @@ func (s *Session) recoverMedia(reason string) error {
 	if _, err := s.mediaAction("unmute", 0); err != nil {
 		s.log.Debugf("[PIPELINE:recovery] unmute: %v", err)
 	}
-	rep, err := ensurePlayback(media, s.log, 1.0, 15*time.Second)
+	rep, err := ensurePlayback(media, s.log, 1.0, 15*time.Second, true)
 	if err != nil {
 		return fmt.Errorf("recover media playback: %w", err)
 	}
@@ -869,5 +1090,6 @@ func (s *Session) recoverMedia(reason string) error {
 	s.mu.Unlock()
 	s.setDetail("[6/6] Streaming live")
 	s.log.Infof("[PIPELINE:recovery] media recovered, share stayed up: %s", rep.describe())
+	s.activateMeetTab()
 	return nil
 }

@@ -209,9 +209,9 @@ func engineKindOf(kind string) engine.MediaKind {
 // workflowScreenText renders the prompt for wherever the workflow stands.
 func (b *Bot) workflowScreenText(userID int64, f *flow) string {
 	if f.step == stepNone {
-		userLang := b.st.GetUserAudioLang(userID)
-		guestName, _ := b.effectiveGuestName(userID)
 		u := b.userSettings(userID)
+		userLang := u.AudioLang
+		guestName, _ := b.effectiveGuestName(userID)
 		return confirmText(f.meet, f.media, engineKindOf(f.mediaKind), userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID))
 	}
 	return flowText(f.step, f.meet)
