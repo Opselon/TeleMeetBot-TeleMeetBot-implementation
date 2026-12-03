@@ -93,6 +93,14 @@ func WatchMeet(ctx context.Context, browserCfg BrowserConfig, meet MeetOptions, 
 
 	// Join as a guest: name, mute camera/mic (no fake-device green tile), click.
 	deadline := time.Now().Add(150 * time.Second)
+	// Botcheck episode bookkeeping, mirroring the session join loop: the
+	// verification screen used to fall through to the "never joined"
+	// sleep, with no reload and no honest error. A continuous episode
+	// gets botcheckPatience, then one reload and a fresh episode, up to
+	// botcheckMaxReloads reloads; past that WatchMeet fails fast naming
+	// browser verification.
+	var botcheckSince time.Time
+	botcheckReloads := 0
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			return rep, ctx.Err()
@@ -101,8 +109,48 @@ func WatchMeet(ctx context.Context, browserCfg BrowserConfig, meet MeetOptions, 
 		switch stage {
 		case "meeting":
 			rep.Joined = true
+		case "botcheck":
+			// Dismiss the sign-in nudge, bring the tab forward, and wait
+			// out the check — but bounded: reload past the patience, and
+			// fail honestly past the reload budget instead of sleeping to
+			// "never joined". No host is involved in this stall.
+			if botcheckSince.IsZero() {
+				botcheckSince = time.Now()
+			}
+			watchClickGotIt(p)
+			if _, err := p.Activate(); err != nil {
+				log.Warnf("[PIPELINE:watch] could not bring the Meet tab to the front: %v", err)
+			}
+			if waited := time.Since(botcheckSince); waited >= botcheckPatience {
+				if botcheckReloads < botcheckMaxReloads {
+					botcheckReloads++
+					log.Infof("[PIPELINE:watch] browser verification unresolved after %s, reloading the meeting page (attempt %d/%d)",
+						waited.Round(time.Second), botcheckReloads, botcheckMaxReloads)
+					if err := p.Timeout(60 * time.Second).Navigate(opt.MeetURL); err != nil {
+						return rep, fmt.Errorf("reload the meeting page: %w", err)
+					}
+					_ = p.WaitLoad()
+					time.Sleep(1500 * time.Millisecond)
+					botcheckSince = time.Now()
+				} else {
+					return rep, fmt.Errorf("Google's browser verification (\"confirm you're not a bot\") never resolved after %d page reloads and %s — the browser could not be verified from this network; no knock was ever sent", botcheckReloads, waited.Round(time.Second))
+				}
+			} else {
+				log.Infof("[PIPELINE:watch] botcheck: %s", info)
+			}
+			time.Sleep(1500 * time.Millisecond)
+			continue
 		case "prejoin":
-			_, _ = p.Eval(watchFillNameJS(name))
+			botcheckSince = time.Time{}
+			if !watchFillName(p, name) {
+				// A name field is present but would not take the name:
+				// the Join button stays disabled on the empty field, so
+				// clicking now would be a no-op spin. Wait for the field
+				// instead of hammering a disabled button.
+				log.Warnf("[PIPELINE:watch] guest name field would not take the name; not clicking Join")
+				time.Sleep(1200 * time.Millisecond)
+				continue
+			}
 			_, _ = p.Eval(watchMuteJS())
 			clicked, label := watchClickJoin(p)
 			if clicked {
@@ -111,6 +159,7 @@ func WatchMeet(ctx context.Context, browserCfg BrowserConfig, meet MeetOptions, 
 			time.Sleep(1200 * time.Millisecond)
 			continue
 		case "lobby", "blocked":
+			botcheckSince = time.Time{}
 			log.Infof("[PIPELINE:watch] %s: %s", stage, info)
 		case "login":
 			return rep, fmt.Errorf("the meeting requires a signed-in Google account")
@@ -202,23 +251,80 @@ func watchStage(p *rod.Page) (string, string) {
 	return strings.ToLower(arr[0].Str()), strings.TrimSpace(arr[1].Str())
 }
 
+// watchFillName types the guest name into the prejoin name field. It
+// returns true when it is safe to click Join: the name was filled (or was
+// already there), or there is no name field at all. It returns false only
+// when a name field is present but would not take the name — the Join
+// button stays disabled on the empty field, so clicking would spin
+// forever. Like the session's fillGuestName, it matches ONLY inputs whose
+// placeholder, aria-label, or associated <label> contains "name", never
+// any empty input: a code/link box before the name field must not swallow
+// the name.
+func watchFillName(p *rod.Page, name string) bool {
+	res, err := p.Timeout(5 * time.Second).Eval(watchFillNameJS(name))
+	if err != nil {
+		return false
+	}
+	return res.Value.Bool()
+}
+
 func watchFillNameJS(name string) string {
 	enc, _ := json.Marshal(name)
 	return fmt.Sprintf(`() => {
   const NAME = %s;
+  if (!NAME) return true;
+  const labelText = (el) => {
+    let t = "";
+    try {
+      const labs = el.labels ? Array.from(el.labels) : [];
+      for (const lb of labs) t += " " + ((lb.innerText || lb.textContent) || "");
+      const id = el.getAttribute('id');
+      if (id) {
+        const lb = document.querySelector('label[for="' + CSS.escape(id) + '"]');
+        if (lb) t += " " + ((lb.innerText || lb.textContent) || "");
+      }
+    } catch (e) {}
+    return t.toLowerCase();
+  };
   for (const el of document.querySelectorAll('input')) {
     const r = el.getBoundingClientRect();
     if (r.width < 5 || r.height < 5) continue;
     const ph = ((el.getAttribute('placeholder') || "") + " " + (el.getAttribute('aria-label') || "")).toLowerCase();
-    if (!(ph.includes("name") || el.value === "")) continue;
-    el.focus(); el.value = NAME;
+    if (!(ph.includes("name") || labelText(el).includes("name"))) continue;
+    if (el.value === NAME) return true;
+    el.focus();
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+    if (setter) { setter.call(el, NAME); } else { el.value = NAME; }
     el.dispatchEvent(new Event('input', {bubbles: true}));
     el.dispatchEvent(new Event('change', {bubbles: true}));
     el.blur();
+    return el.value === NAME;
+  }
+  return true;
+}`, enc)
+}
+
+// watchClickGotIt dismisses the sign-in nudge on Google's bot-verification
+// interstitial ("Got it"). False when no such button is visible.
+func watchClickGotIt(p *rod.Page) bool {
+	res, err := p.Timeout(5 * time.Second).Eval(`() => {
+  const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
+  for (const el of document.querySelectorAll('button, [role=button], div[role=button]')) {
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    const label = norm(el.getAttribute('aria-label') || "");
+    const text = norm(el.innerText || el.textContent || "");
+    if (label !== "got it" && text !== "got it") continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    el.click();
     return true;
   }
   return false;
-}`, enc)
+}`)
+	if err != nil {
+		return false
+	}
+	return res.Value.Bool()
 }
 
 func watchMuteJS() string {
@@ -239,6 +345,7 @@ func watchClickJoin(p *rod.Page) (bool, string) {
   const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
   let best = null, bestScore = 0;
   for (const el of document.querySelectorAll('button, [role=button], div[role=button]')) {
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
     const t = norm((el.getAttribute('aria-label') || "") + " " + (el.innerText || el.textContent || ""));
     let score = 0;
     if (t === "join now" || t === "ask to join") score = 3;

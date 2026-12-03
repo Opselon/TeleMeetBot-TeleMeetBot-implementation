@@ -63,6 +63,23 @@ const (
 	maxMeetingConfirmChecks = 4
 )
 
+// Botcheck pacing: Google's browser-verification interstitial used to be a
+// pure wait until the 5-minute host deadline, which then blamed the host
+// gate for a stall no host could ever clear. A botcheck that does not
+// resolve is either transient (a reload clears it) or terminal (the browser
+// will never verify from this network) — so a continuous botcheck episode
+// gets botcheckPatience, then one reopenMeet and a fresh episode, up to
+// botcheckMaxReloads reloads, and then the join fails fast with an honest
+// browser-verification error. The patience is a var, not a const, so tests
+// can shrink it; production stays at ~75s per episode. The reload budget
+// is deliberately smaller than the join timeout's: with the default 120s
+// join timeout the loop typically reloads once and then hits the deadline,
+// which the botcheck-only timeout error below also names honestly.
+var (
+	botcheckPatience   = 75 * time.Second
+	botcheckMaxReloads = 3
+)
+
 // clickRetryWait returns how long a prejoin click may stay unconfirmed before
 // another click is justified. "Ask to join" registers a knock server-side and
 // may be throttled by Meet, so knocks are retried on a wider cadence than the
@@ -1833,6 +1850,11 @@ func (s *Session) openMeet() error {
 	}
 	_ = p.WaitLoad()
 	s.setLastMeetLoad()
+	// Bring the Meet tab to the front: a backgrounded tab's page work stalls
+	// in headless Chrome, and the media leg's activation leaves this tab
+	// backgrounded. Only the botcheck case used to activate — the prejoin
+	// screen needs the same treatment from the first observation.
+	s.activateMeetTab()
 	// Meet is a SPA: give it a beat to start rendering. The join loop's
 	// event-driven observer (meetStageWait) notices the prejoin screen the
 	// moment it appears, so this only needs to cover the blank page.
@@ -1906,6 +1928,33 @@ func (s *Session) joinMeeting() error {
 	meetingConfirmed := false
 	confirmChecks := 0
 
+	// Botcheck episode bookkeeping. A botcheck episode is one continuous
+	// run of botcheck observations; it ends when the page leaves botcheck
+	// (resolved) or when the loop reloads the page and starts a fresh
+	// episode. botcheckOnly stays true until any decisive non-botcheck
+	// stage is seen — it is what keeps a botcheck-only timeout honest
+	// (see the timeout error below): a stall that was only ever the
+	// browser check must never be reported as the host gate.
+	var botcheckSince time.Time
+	botcheckReloads := 0
+	botcheckDiagDone := false
+	botcheckOnly := true
+
+	// Lobby knock bookkeeping. A knock can be dropped server-side — the
+	// lobby then never admits, and the old loop waited it out until the
+	// host deadline. The lobby is re-requested on the same backoff cadence
+	// as blocked (computeReloadInterval, starting at the 6s step so a
+	// knock that admits in a few seconds is never cut off by an early
+	// reload): reopenMeet returns to the prejoin screen, the loop knocks
+	// again, and the "bot knocked" card text is kept throughout.
+	var lobbySince time.Time
+	lobbyReloads := 0
+
+	// Prejoin entry bookkeeping: mutePrejoinDevices runs once per prejoin
+	// entry, not every poll iteration between fill and click — re-muting
+	// every ~1s is pure CDP churn, and the tab is activated on entry too.
+	prejoinEntered := false
+
 	computeReloadInterval := func(attempts int) time.Duration {
 		var base time.Duration
 		switch {
@@ -1939,6 +1988,23 @@ func (s *Session) joinMeeting() error {
 		if stage != lastStage {
 			lastStage = stage
 			s.log.Infof("session %s: meet stage=%s %q", s.ID, stage, info)
+		}
+		// Per-stage episode trackers reset the moment the page leaves the
+		// stage; a decisive stage other than botcheck also ends the
+		// "botcheck-only" stall story for the timeout error.
+		if stage != "botcheck" {
+			botcheckSince = time.Time{}
+			botcheckDiagDone = false
+		}
+		if stage != "lobby" {
+			lobbySince = time.Time{}
+		}
+		if stage != "prejoin" {
+			prejoinEntered = false
+		}
+		switch stage {
+		case "meeting", "lobby", "blocked", "login", "prejoin":
+			botcheckOnly = false
 		}
 		switch stage {
 		case "meeting":
@@ -1982,8 +2048,28 @@ func (s *Session) joinMeeting() error {
 			// must tap Admit. Say exactly that, or the operator reads
 			// "waiting for host" as a stuck bot.
 			s.setState(StateWaitingForAdmission, "[4/6] The bot knocked — tap Admit in your meeting to let it in")
-			pace = lobbyPollInterval
-			s.logHostWait(&lastWaitNote, "lobby", "knocked, waiting for the host to admit it", 0, hostWaitStarted)
+			// A knock can be dropped: the lobby then never admits, and
+			// waiting it out until the host deadline strands the bot.
+			// Re-request entry on the blocked cadence — reopenMeet returns
+			// to the prejoin screen and the loop knocks again. The first
+			// reload waits out the 6s backoff step, so a knock that admits
+			// within a few seconds is never cut off by an early reload.
+			if lobbySince.IsZero() {
+				lobbySince = time.Now()
+			}
+			if waited := time.Since(lobbySince); waited >= computeReloadInterval(lobbyReloads+2) {
+				lobbyReloads++
+				s.log.Infof("[PIPELINE:meet] session %s: lobby never admitted after %s, re-requesting entry to knock again (attempt %d)",
+					s.ID, waited.Round(time.Second), lobbyReloads)
+				if err := s.reopenMeet(); err != nil {
+					return fmt.Errorf("reload the meeting page: %w", err)
+				}
+				lobbySince = time.Now()
+				pace = 2 * time.Second
+			} else {
+				pace = lobbyPollInterval
+				s.logHostWait(&lastWaitNote, "lobby", "knocked, waiting for the host to admit it", lobbyReloads, hostWaitStarted)
+			}
 		case "blocked":
 			if phrase := blockedFatalPhrase(info); phrase != "" {
 				return fmt.Errorf("cannot join this meeting: %s", phrase)
@@ -2072,30 +2158,74 @@ func (s *Session) joinMeeting() error {
 			// s-83495cdb, proven by reading the live tab's DOM: "Getting
 			// ready... System info will be sent to confirm you're not a
 			// bot"). It must not be read as the lobby: no knock was ever
-			// sent, so no admission can ever arrive. Dismiss the sign-in
-			// nudge ("Got it") and bring the Meet tab to the front — a
-			// backgrounded tab's page work stalls in headless Chrome (the
-			// media leg proved it), and the media tab's activation leaves
-			// this tab backgrounded — then wait for the check to resolve
-			// to the prejoin screen.
+			// sent, so no admission can ever arrive — and it must NOT
+			// start the host clock (extendWaitForHost): a botcheck stall
+			// blamed on the host gate is a lie the operator cannot act
+			// on. Dismiss the sign-in nudge ("Got it") and bring the Meet
+			// tab to the front — a backgrounded tab's page work stalls in
+			// headless Chrome (the media leg proved it), and the media
+			// tab's activation leaves this tab backgrounded.
+			//
+			// Bounded patience, then escalation: a continuous botcheck
+			// episode gets botcheckPatience; if it still has not resolved,
+			// reopenMeet starts a fresh episode (the check is often
+			// transient and clears on reload), up to botcheckMaxReloads
+			// reloads. Past that the join fails fast with an honest
+			// browser-verification error — never the host-gate text.
 			resetClick()
-			extendWaitForHost()
+			if botcheckSince.IsZero() {
+				botcheckSince = time.Now()
+			}
+			if !botcheckDiagDone {
+				botcheckDiagDone = true
+				s.log.Warnf("[PIPELINE:meet] session %s: browser-verification screen: %s", s.ID, s.dumpBotcheckDiagnostic())
+			}
 			if s.clickGotIt() {
 				s.log.Infof("[PIPELINE:meet] session %s: dismissed the sign-in prompt on the browser-verification screen", s.ID)
 			}
-			if meet := s.meetTab(); meet != nil {
-				if _, err := meet.Activate(); err != nil {
-					s.log.Warnf("[PIPELINE:meet] session %s: could not bring the Meet tab to the front: %v", s.ID, err)
+			s.activateMeetTab()
+			s.setState(StateWaitingForAdmission, "[4/6] Google is checking the browser — waiting for verification to clear…")
+			if waited := time.Since(botcheckSince); waited >= botcheckPatience {
+				if botcheckReloads < botcheckMaxReloads {
+					botcheckReloads++
+					s.log.Infof("[PIPELINE:meet] session %s: browser verification unresolved after %s, reloading the meeting page (attempt %d/%d)",
+						s.ID, waited.Round(time.Second), botcheckReloads, botcheckMaxReloads)
+					if err := s.reopenMeet(); err != nil {
+						return fmt.Errorf("reload the meeting page: %w", err)
+					}
+					botcheckSince = time.Now()
+					botcheckDiagDone = false
+					pace = 2 * time.Second
+				} else {
+					s.log.Warnf("[PIPELINE:meet] session %s: browser verification still unresolved after %d reloads: %s",
+						s.ID, botcheckReloads, s.dumpBotcheckDiagnostic())
+					return fmt.Errorf("meet join failed: Google's browser verification (\"confirm you're not a bot\") never resolved after %d page reloads and %s — the browser could not be verified from this network; retry later or from a non-datacenter network. no knock was ever sent and no host admission was awaited, so this is not a host-admission wait", botcheckReloads, time.Since(botcheckSince).Round(time.Second))
 				}
+			} else {
+				pace = 2 * time.Second
+				s.logHostWait(&lastWaitNote, "botcheck", "browser verification running, waiting for the prejoin screen", botcheckReloads, botcheckSince)
 			}
-			s.setState(StateWaitingForAdmission, "[4/6] Google is checking the browser — waiting for the meeting to open…")
-			pace = 2 * time.Second
-			s.logHostWait(&lastWaitNote, "botcheck", "browser verification running, waiting for the prejoin screen", 0, hostWaitStarted)
 		case "prejoin":
 			s.setState(StateJoining, "[4/6] Prejoin screen: preparing and joining")
-			s.fillGuestName()
-			s.mutePrejoinDevices()
-			if !clickAt.IsZero() && unlandedClicks >= maxPrejoinClicks {
+			// Entry work, once per prejoin observation run: bring the tab
+			// to the front (openMeet already did, but a reload or a
+			// backgrounded tab can undo it) and mute the devices. Muting
+			// every iteration between fill and click was pure CDP churn.
+			if !prejoinEntered {
+				prejoinEntered = true
+				s.activateMeetTab()
+				s.mutePrejoinDevices()
+			}
+			// The name field gates the Join button: Meet keeps it disabled
+			// while the field is empty, and clickJoin skips disabled
+			// buttons — so a failed fill must NOT be followed by a click,
+			// or the loop spins in prejoin forever clicking nothing. A
+			// page with no name field at all (knock-only prejoin) is not
+			// a fill failure and still clicks.
+			if filled, namePresent := s.fillGuestNameDetailed(); namePresent && !filled {
+				s.log.Warnf("[PIPELINE:meet] session %s: guest name field is present but could not be filled; not clicking Join", s.ID)
+				pace = 900 * time.Millisecond
+			} else if !clickAt.IsZero() && unlandedClicks >= maxPrejoinClicks {
 				// The page swallowed click after click; only a full reload can
 				// move it forward.
 				s.log.Infof("[PIPELINE:meet] session %s: %d join clicks never left the prejoin screen, reloading the page", s.ID, unlandedClicks)
@@ -2133,6 +2263,16 @@ func (s *Session) joinMeeting() error {
 		if err := s.ctxSleep(pace); err != nil {
 			return err
 		}
+	}
+	// The stall was botcheck-only (or the loop is still sitting on the
+	// verification screen): the browser check never resolved, no knock was
+	// ever sent, and no host admission was ever awaited — so the error
+	// must name browser verification, never the host gate. A host-gate
+	// error here would send the operator to chase a host who cannot help.
+	// botcheckOnly alone is not enough: a page that never classified at
+	// all (unknown throughout) never showed the check either.
+	if lastStage == "botcheck" || (botcheckOnly && botcheckReloads > 0) {
+		return fmt.Errorf("meet join timed out after %s: Google's browser verification never resolved (browser verification stalled; last stage=%s, reloads=%d). no knock was sent and no host admission was awaited — retry later or from a non-datacenter network", timeout, lastStage, botcheckReloads)
 	}
 	if !hostWaitStarted.IsZero() {
 		return fmt.Errorf("timed out waiting %s for the meeting to accept guests: Google's host gate refused every entry attempt (no one can join a meeting unless invited or admitted by the host). the meeting opener must be inside the call with the account that created the link — the bot joins automatically the moment the room opens. if the room is already open, connect a Google account via /account: Meet sometimes refuses guests that are not signed in", deadline.Sub(hostWaitStarted).Round(time.Second))

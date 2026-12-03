@@ -104,7 +104,14 @@ const meetClassifyFn = `() => {
   // a "Join now" button — but the bot kept waiting in botcheck, never
   // reached the prejoin case, never filled the guest name, and the Join
   // now button stayed disabled on the empty name field).
-  if (/join now|ask to join|ready to join/.test(body) || vis('input[placeholder*="name" i]') || vis('input[aria-label*="name" i]')) {
+  //
+  // The prejoin signals are deliberately redundant: body text ("Join now",
+  // "Ask to join", "This call is open to anyone" — the live s-842f4f8b
+  // screen) and a visible name input. Shadow-DOM controls are a known gap:
+  // querySelectorAll cannot see into a closed shadow root, so a Meet build
+  // that renders prejoin entirely inside shadow DOM classifies as unknown,
+  // not prejoin.
+  if (/join now|ask to join|ready to join|this call is open to anyone|open to anyone/.test(body) || vis('input[placeholder*="name" i]') || vis('input[aria-label*="name" i]')) {
     return ["prejoin", "prejoin screen"];
   }
   // Google's bot-verification interstitial ("Getting ready... System info
@@ -113,17 +120,33 @@ const meetClassifyFn = `() => {
   // text ("You'll be able to join") AND a "Sign in" button, so without
   // this branch it misreads as the lobby (session s-83495cdb, 2026-11-24:
   // the live tab's DOM proved it) and the bot waits for an admission
-  // nobody can give. Checked after prejoin (see above) but before lobby
-  // and login; the phrases are unique to the interstitial's body, while
-  // "getting ready" alone is too generic to trust.
-  if (/confirm you're not a bot|system info will be sent/.test(body)) {
+  // nobody can give. Checked after prejoin (see above) but before blocked
+  // and lobby; the phrases are unique to the interstitial's body, while
+  // "getting ready" alone is too generic to trust. The wording varies
+  // between Meet builds ("verifying your browser", "are you a robot"),
+  // so the set is deliberately broad — but every phrase still names the
+  // verification itself, never a bare "you'll be able to join".
+  if (/confirm you're not a bot|system info will be sent|verifying your browser|checking your browser|browser verification|are you a robot|not a robot|verify you'?re (not )?a robot|verify you are (not )?a robot|human verification|confirm you are (not )?a robot/.test(body)) {
     return ["botcheck", "google is verifying the browser"];
   }
-  if (/waiting for (the )?host|you.ll be able to join|someone will let you in|waiting to be admitted|you.ll join when someone lets you in|asking to join|asking to be let in/.test(body)) {
-    return ["lobby", "in the lobby, host must admit"];
-  }
+  // Blocked is checked before the lobby: the host-gated page ("You can't
+  // join this video call — no one can join a meeting unless invited or
+  // admitted by the host", live probe 2026-12-03) is a waitable block with
+  // its own re-entry cadence, and it must never be read as a knock lobby —
+  // no knock was ever sent, so no admission can arrive.
   if (/meeting is full|you can.t join this (video )?call|this meeting has ended|the call has ended|invalid meeting|check your meeting code|no one can join|ask the host|needs permission/.test(body)) {
     return ["blocked", excerpt];
+  }
+  // The lobby regex deliberately does NOT match "you'll be able to join":
+  // botcheck pages carry that phrase too, and a botcheck variant whose
+  // verification wording is not in the list above would otherwise land
+  // here as a phantom lobby. What is left is the genuine knock lobby:
+  // the bot already asked, and the host must let it in. The guard below
+  // is belt-and-braces for the same confusion — any verification wording
+  // at all keeps the page out of the lobby.
+  if (!/not a bot|robot|human verification|verifying your browser|checking your browser|browser verification/.test(body) &&
+      /waiting for (the )?host|you.ll join when someone lets you in|someone will let you in|waiting to be admitted|asking to join|asking to be let in/.test(body)) {
+    return ["lobby", "in the lobby, host must admit"];
   }
   if (/sign in|use a personal account|join with a google account/.test(body)) {
     return ["login", snippet(/sign in|use a personal account|join with a google account/)];
@@ -338,11 +361,29 @@ func (s *Session) meetStageWait(maxWait time.Duration) (string, string) {
 }
 
 // fillGuestName types the configured guest name into the prejoin name field.
+// It returns true only when the name field holds the name afterwards
+// (read-back verified). See fillGuestNameDetailed for the field-presence
+// distinction the join loop needs: a page with no name field at all is not
+// a fill failure, and must not block the Join click.
 func (s *Session) fillGuestName() bool {
+	filled, _ := s.fillGuestNameDetailed()
+	return filled
+}
+
+// fillGuestNameDetailed is fillGuestName with the presence bit: (filled,
+// nameFieldPresent). The name field is matched ONLY by a "name" marker —
+// placeholder, aria-label, or an associated <label> — never by "any empty
+// input": the old matcher filled the first empty input it found, so a
+// code/link box placed before the name field swallowed the name, the real
+// name field stayed empty, and the Join button stayed disabled while the
+// loop spun in prejoin forever. A fill that does not read back as the name
+// is a failure, not a "filled" — Meet only enables Join once the field
+// actually holds a name.
+func (s *Session) fillGuestNameDetailed() (filled bool, nameFieldPresent bool) {
 	meet := s.meetTab()
 	if meet == nil {
 		s.log.Debugf("[PIPELINE:meet] session %s: fillGuestName skipped: meetTab is nil", s.ID)
-		return false
+		return false, false
 	}
 	nameToUse := s.mgr.meetCfg.GuestName
 	if s.guestNameOverride != "" {
@@ -352,14 +393,24 @@ func (s *Session) fillGuestName() bool {
 	js := fmt.Sprintf(`() => {
   const NAME = %s;
   if (!NAME) return "no_name";
-  const inputs = Array.from(document.querySelectorAll('input'));
-  let matched = 0;
-  for (const el of inputs) {
+  const labelText = (el) => {
+    let t = "";
+    try {
+      const labs = el.labels ? Array.from(el.labels) : [];
+      for (const lb of labs) t += " " + ((lb.innerText || lb.textContent) || "");
+      const id = el.getAttribute('id');
+      if (id) {
+        const lb = document.querySelector('label[for="' + CSS.escape(id) + '"]');
+        if (lb) t += " " + ((lb.innerText || lb.textContent) || "");
+      }
+    } catch (e) {}
+    return t.toLowerCase();
+  };
+  for (const el of document.querySelectorAll('input')) {
     const r = el.getBoundingClientRect();
     if (r.width < 5 || r.height < 5) continue;
     const ph = ((el.getAttribute('placeholder') || "") + " " + (el.getAttribute('aria-label') || "")).toLowerCase();
-    if (!(ph.includes("name") || el.value === "")) continue;
-    matched++;
+    if (!(ph.includes("name") || labelText(el).includes("name"))) continue;
     if (el.value === NAME) return "already_set";
     el.focus();
     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
@@ -371,22 +422,31 @@ func (s *Session) fillGuestName() bool {
     el.dispatchEvent(new Event('input', {bubbles: true}));
     el.dispatchEvent(new Event('change', {bubbles: true}));
     el.blur();
-    return "filled";
+    if (el.value === NAME) return "filled";
+    return "readback_mismatch";
   }
   return "not_found";
 }`, name)
 	res, err := meet.Timeout(4 * time.Second).Eval(js)
 	if err != nil {
 		s.log.Warnf("[PIPELINE:meet] session %s: fillGuestName eval error: %v", s.ID, err)
-		return false
+		return false, false
 	}
 	status := res.Value.Str()
-	if status == "filled" || status == "already_set" {
+	switch status {
+	case "filled", "already_set":
 		s.log.Infof("[PIPELINE:meet] session %s: fillGuestName status=%s name=%q", s.ID, status, nameToUse)
-		return true
+		return true, true
+	case "readback_mismatch":
+		s.log.Warnf("[PIPELINE:meet] session %s: fillGuestName status=readback_mismatch name=%q — the name field did not keep the name, not clicking Join", s.ID, nameToUse)
+		return false, true
+	case "not_found":
+		s.log.Debugf("[PIPELINE:meet] session %s: fillGuestName status=not_found name=%q", s.ID, nameToUse)
+		return false, false
+	default:
+		s.log.Debugf("[PIPELINE:meet] session %s: fillGuestName status=%s name=%q", s.ID, status, nameToUse)
+		return false, false
 	}
-	s.log.Debugf("[PIPELINE:meet] session %s: fillGuestName status=%s name=%q", s.ID, status, nameToUse)
-	return false
 }
 
 // clickJoin clicks "Join now" / "Ask to join" on the prejoin screen.
@@ -719,6 +779,50 @@ func (s *Session) clickMoreOptionsShareItem() (bool, string) {
 	}
 	label := strings.TrimSpace(res.Value.Str())
 	return label != "", label
+}
+
+// dumpBotcheckDiagnostic returns a compact snapshot of the
+// bot-verification page: visible buttons plus an excerpt of the page text.
+// It exists because a stuck botcheck is otherwise undiagnosable from logs —
+// the stage name alone does not say which interstitial variant Google
+// served, or whether a "Got it" nudge or a join button was present at all.
+func (s *Session) dumpBotcheckDiagnostic() string {
+	meet := s.meetTab()
+	if meet == nil {
+		return "no meet tab"
+	}
+	res, err := meet.Timeout(3 * time.Second).Eval(`() => {
+  const norm = x => (x || "").replace(/\s+/g, " ").trim();
+  const text = norm((document.body || {}).innerText || "").slice(0, 400);
+  const btns = [];
+  for (const el of document.querySelectorAll('button, [role=button]')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const aria = norm(el.getAttribute('aria-label') || "");
+    const txt = norm(el.innerText || el.textContent || "").slice(0, 40);
+    if (aria || txt) btns.push((aria || txt) + (el.disabled ? " [disabled]" : ""));
+  }
+  return "buttons=[" + btns.slice(0, 12).join(" | ") + "] text=" + JSON.stringify(text);
+}`)
+	if err != nil {
+		return err.Error()
+	}
+	return res.Value.Str()
+}
+
+// activateMeetTab brings the Meet tab to the front. A backgrounded tab's
+// page work stalls in headless Chrome, and the media leg's activation leaves
+// this tab backgrounded — so the join loop activates it on open and on
+// every prejoin entry, and the botcheck case activates it on every
+// observation. It is a no-op when the tab is already frontmost.
+func (s *Session) activateMeetTab() {
+	meet := s.meetTab()
+	if meet == nil {
+		return
+	}
+	if _, err := meet.Activate(); err != nil {
+		s.log.Warnf("[PIPELINE:meet] session %s: could not bring the Meet tab to the front: %v", s.ID, err)
+	}
 }
 
 // dumpToolbarButtons returns a compact summary of buttons currently in the DOM.
