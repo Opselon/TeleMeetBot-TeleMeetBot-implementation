@@ -13,9 +13,9 @@ import (
 
 // meetClassifyFn is the page script classifying where the bot is. It must stay
 // in function form (no IIFE wrap) for rod's Eval, and it returns [stage,
-// detail] — stages: meeting, lobby, blocked, prejoin, login, unknown. For
-// "blocked" the detail is the page's own (lowercased) excerpt so the Go side
-// can tell terminal blocks from host-gated waits.
+// detail] — stages: meeting, lobby, blocked, prejoin, signin-dialog, botcheck,
+// login, unknown. For "blocked" the detail is the page's own (lowercased)
+// excerpt so the Go side can tell terminal blocks from host-gated waits.
 //
 // Stage classification is body-text based (see references/meet-guest-flow.md);
 // the in-meeting stage additionally takes ground truth from the publisher hook
@@ -53,6 +53,21 @@ const meetClassifyFn = `() => {
       return false;
     } catch (e) { return false; }
   };
+  // A visible button whose label is exactly "Continue as guest" — the
+  // guest entry point of Google's sign-in dialog. Shared by the classifier
+  // (signin-dialog stage) and the click helper on the Go side.
+  const hasGuestButton = () => {
+    try {
+      for (const el of document.querySelectorAll('button, [role=button], div[role=button]')) {
+        const t = ((el.getAttribute('aria-label') || "") + " " + (el.innerText || el.textContent || "")).replace(/\s+/g, " ").trim().toLowerCase();
+        if (t === "continue as guest" || t.startsWith("continue as guest")) {
+          const r = el.getBoundingClientRect();
+          if (r.width >= 2 && r.height >= 2) return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  };
 
   // In-meeting controls that only exist once the call is active. Checked
   // before the body-text walk (innerText forces a full layout pass) because
@@ -85,6 +100,25 @@ const meetClassifyFn = `() => {
 
   if (/you are presenting|you're presenting|stop presenting|you are sharing|you're sharing|stop sharing/.test(body)) {
     return ["meeting", "presentation indicators visible"];
+  }
+  // Google's sign-in dialog ("To join this meeting, sign in to the email
+  // account where you received the invite", with "Continue as guest" /
+  // "Sign in with Google") — served to signed-out guests BEFORE the prejoin
+  // screen, and sometimes as a modal OVER it. It is checked BEFORE prejoin:
+  // the prejoin screen is visible behind the modal, so the prejoin branch
+  // would match first and the bot would fill the name and click Join now
+  // behind the modal — Google ignores that click because no guest identity
+  // was ever established, and serves the blocked page instead (session
+  // s-6b7d9068, 2026-12-03: one "blocked" classification, then 19
+  // re-entry reloads of a gate that could never lift). A visible
+  // "Continue as guest" button is the decisive signal; the invite sentence
+  // is the fallback for builds that render the button where
+  // querySelectorAll cannot see it. This stage is distinct from "login"
+  // below: the login stage is the bounced home screen ("Sign in"), while
+  // this dialog is served ON the meeting link and must be answered, not
+  // re-entered around.
+  if (hasGuestButton() || /continue as guest|sign in to the email account where you received the invite|to join this meeting, sign in/.test(body)) {
+    return ["signin-dialog", "google sign-in dialog: continue as guest"];
   }
   // Prejoin is checked BEFORE the lobby and BEFORE botcheck: the prejoin
   // screen itself carries lobby-like helper text ("You'll be able to join
@@ -286,6 +320,53 @@ func blockedFatalPhrase(detail string) string {
 		}
 	}
 	return ""
+}
+
+// blockedEntryKind tells a "blocked" excerpt's three apart — the join loop
+// must not report them as one undifferentiated "host gate":
+//   - "host-not-started": Google's own wording says the meeting hasn't
+//     started / the host hasn't joined. Only this kind may be reported as
+//     "waiting for the host to start it".
+//   - "guest-refused": Google demands a sign-in or a permission the guest
+//     flow cannot supply. Waiting for the host cannot clear this; the join
+//     fails fast with the honest reason.
+//   - "host-gated": the classic "no one can join a meeting unless invited
+//     or admitted by the host" page. It clears once the host is in the call
+//     (session s-1013c696 waited it out), so the loop waits — but the card
+//     quotes Google's refusal instead of asserting the meeting "is not open
+//     yet", which Google never said.
+func blockedEntryKind(detail string) string {
+	d := strings.ToLower(detail)
+	for _, phrase := range []string{
+		"hasn't started",
+		"has not started",
+		"not started yet",
+		"meeting hasn't started",
+		"waiting for the host to start",
+		"host hasn't joined",
+		"host has not joined",
+		"waiting for the host to join",
+	} {
+		if strings.Contains(d, phrase) {
+			return "host-not-started"
+		}
+	}
+	for _, phrase := range []string{
+		"sign in",
+		"signed in",
+		"sign-in",
+		"permission",
+		"not invited",
+		"you're not invited",
+		"you are not invited",
+		"need an invitation",
+		"needs an invitation",
+	} {
+		if strings.Contains(d, phrase) {
+			return "guest-refused"
+		}
+	}
+	return "host-gated"
 }
 
 // meetSignInGate reports whether the Meet tab is showing a sign-in demand
@@ -523,6 +604,83 @@ func (s *Session) clickGotIt() bool {
 		return true
 	}
 	return false
+}
+
+// clickContinueAsGuest clicks "Continue as guest" on Google's sign-in
+// dialog (see the signin-dialog stage in meetClassifyFn). It returns false
+// when no such button is visible — the dialog may still be rendering, or
+// the classifier matched its body text while the button lives where
+// querySelectorAll cannot see it — so the caller retries on a bounded
+// budget and then fails fast instead of clicking Join behind the dialog.
+// Never fill the guest name or click Join while the dialog is present:
+// Google ignores a Join click made before guest identity is established.
+func (s *Session) clickContinueAsGuest() bool {
+	meet := s.meetTab()
+	if meet == nil {
+		return false
+	}
+	res, err := meet.Timeout(4 * time.Second).Eval(`() => {
+  const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const els = Array.from(document.querySelectorAll('button, [role=button], div[role=button]'));
+  for (const el of els) {
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    const label = norm(el.getAttribute('aria-label') || "");
+    const text = norm(el.innerText || el.textContent || "");
+    if (label !== "continue as guest" && text !== "continue as guest" &&
+        !label.startsWith("continue as guest") && !text.startsWith("continue as guest")) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    try { el.scrollIntoView({block: 'center'}); } catch (e) {}
+    el.click();
+    return "continue as guest";
+  }
+  return "";
+}`)
+	if err != nil {
+		s.log.Warnf("[PIPELINE:meet] session %s: clickContinueAsGuest eval error: %v", s.ID, err)
+		return false
+	}
+	if clicked := strings.TrimSpace(res.Value.Str()) != ""; clicked {
+		s.log.Infof("[PIPELINE:meet] session %s: clickContinueAsGuest clicked \"Continue as guest\"", s.ID)
+		return true
+	}
+	return false
+}
+
+// joinNowEnabled reports whether the prejoin screen currently offers a
+// clickable Join button: (present, enabled). A Join button that exists but
+// stays disabled after the name fill means Google has not enabled entry —
+// clicking it is impossible (clickJoin skips disabled buttons) and the loop
+// must say so instead of spinning silently.
+func (s *Session) joinNowEnabled() (present bool, enabled bool) {
+	meet := s.meetTab()
+	if meet == nil {
+		return false, false
+	}
+	res, err := meet.Timeout(4 * time.Second).Eval(`() => {
+  const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const els = Array.from(document.querySelectorAll('button, [role=button], div[role=button]'));
+  for (const el of els) {
+    const t = norm((el.getAttribute('aria-label') || "") + " " + (el.innerText || el.textContent || ""));
+    if (t !== "join now" && t !== "ask to join" && !t.startsWith("join now") && !t.includes("ask to join")) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const dis = el.disabled || el.getAttribute('aria-disabled') === 'true';
+    return JSON.stringify({present: true, enabled: !dis});
+  }
+  return JSON.stringify({present: false, enabled: false});
+}`)
+	if err != nil {
+		return false, false
+	}
+	var st struct {
+		Present bool `json:"present"`
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Value.Str())), &st); err != nil {
+		return false, false
+	}
+	return st.Present, st.Enabled
 }
 
 // mutePrejoinDevices turns off camera and microphone on the prejoin screen,

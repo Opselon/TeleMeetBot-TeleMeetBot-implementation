@@ -79,7 +79,22 @@ func (s *Session) closeStageLocked(now time.Time) {
 	s.stageStarted = time.Time{}
 }
 
-// StageTimings snapshots the pipeline timeline: completed steps carry their
+// recordStageDuration records a directly measured duration for a pipeline
+// step, replacing the tag-derived span. The stage tracker times steps by
+// "[N/6]" setState tags, but run() sets those tags out of order across its
+// concurrent legs ([1/6] Chromium launch, then [3/6] Meet open while the
+// download is still fetching), so the tag span of step 1 closed at 4.8s in
+// session s-6b7d9068 — that was the Chromium-launch time, not the download,
+// which actually took 29.6s. A measured duration is ground truth for its
+// step and wins over the tag span. Caller must NOT hold s.mu (it takes it).
+func (s *Session) recordStageDuration(step int, d time.Duration) {
+	if step < 1 || step > stageCount || d <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stageTimes[step] = d.Seconds()
+}
 // duration, the active step carries -1 with Active set, unstarted steps are
 // omitted. Terminal sessions report every reached step as completed.
 func (s *Session) StageTimings() []StageTiming {
