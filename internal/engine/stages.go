@@ -95,6 +95,7 @@ func (s *Session) recordStageDuration(step int, d time.Duration) {
 	defer s.mu.Unlock()
 	s.stageTimes[step] = d.Seconds()
 }
+
 // duration, the active step carries -1 with Active set, unstarted steps are
 // omitted. Terminal sessions report every reached step as completed.
 func (s *Session) StageTimings() []StageTiming {
