@@ -764,6 +764,10 @@ func (b *Bot) handleCallback(ctx context.Context, q *tgbotapi.CallbackQuery) {
 		b.log.Infof("[PIPELINE:bot] action: remove account by user=%d chat=%d", userID, chatID)
 		_ = b.api.AnswerCallback(q.ID, "Google Account disconnected")
 		b.handleAccountDisconnect(chatID, userID, msgID)
+	case data == cbAccountAddProfile:
+		b.log.Infof("[PIPELINE:bot] action: add google profile (live link) by user=%d chat=%d", userID, chatID)
+		_ = b.api.AnswerCallback(q.ID, "")
+		b.handleAccountAddProfile(chatID, userID, msgID)
 	case data == cbAccountCookiesImport:
 		b.log.Infof("[PIPELINE:bot] action: import google cookies by user=%d chat=%d", userID, chatID)
 		_ = b.api.AnswerCallback(q.ID, "")

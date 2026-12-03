@@ -31,14 +31,14 @@ func accountText(sum googleauth.AccountSummary) string {
 		if !sum.ConnectedAt.IsZero() {
 			sb.WriteString(fmt.Sprintf("• <b>Connected:</b> <code>%s</code>\n", sum.ConnectedAt.Format("2006-01-02 15:04:05 UTC")))
 		}
-		sb.WriteString("\n<i>OAuth only sets the display name the bot joins with. It does not sign the bot into Meet — for a signed-in join, import your Google cookies below.</i>")
+		sb.WriteString("\n<i>OAuth only sets the display name the bot joins with. It does not sign the bot into Meet — for a signed-in join, add your Google profile with the live link below.</i>")
 	} else {
 		sb.WriteString("Status: <b>Guest Mode (Not connected)</b> 🚪\n\n")
 		sb.WriteString("Connect your Google Account securely using official Google Sign-In (OAuth 2.0 + OpenID Connect).\n\n")
 		sb.WriteString("• <b>Zero passwords or manual cookies:</b> Official Google consent screen\n")
 		sb.WriteString("• <b>PKCE & State Validation:</b> Protected against CSRF and code injection\n")
 		sb.WriteString("• <b>AES-256-GCM:</b> Tokens encrypted at rest with multi-tenant isolation\n\n")
-		sb.WriteString("<i>Connecting only sets the display name the bot joins with. It does not sign the bot into Meet — for a signed-in join, import your Google cookies below.</i>\n")
+		sb.WriteString("<i>Connecting only sets the display name the bot joins with. It does not sign the bot into Meet — for a signed-in join, add your Google profile with the live link below.</i>\n")
 	}
 	sb.WriteString("\n🍪 <b>Google cookies:</b> ")
 	if sum.CookiesStored {
@@ -47,10 +47,10 @@ func accountText(sum googleauth.AccountSummary) string {
 		} else {
 			sb.WriteString(fmt.Sprintf("stored ✅ (%d cookies, earliest expiry <code>%s</code>)", sum.CookieCount, sum.CookieEarliestExpiry.Format("2006-01-02 15:04 UTC")))
 		}
-		sb.WriteString("\n<i>The bot joins Meet signed in with these cookies. If Google rejects them, the session fails honestly and asks you to re-export — it never silently falls back to guest.</i>")
+		sb.WriteString("\n<i>The bot joins Meet signed in with these cookies. If Google rejects them, the session fails honestly and asks you to add the profile again — it never silently falls back to guest.</i>")
 	} else {
 		sb.WriteString("not stored — the bot joins as a guest 🚪\n")
-		sb.WriteString("<i>Import your Google session cookies (button below) to join signed in.</i>")
+		sb.WriteString("<i>Easiest way: tap 🔗 Add Google profile (live link) below and sign in to Google inside the server's browser. Manual cookie export (🍪 Import Google cookies) still works as a fallback.</i>")
 	}
 	return sb.String()
 }
@@ -58,6 +58,14 @@ func accountText(sum googleauth.AccountSummary) string {
 // accountKB builds the keyboard for the Google Account card.
 func accountKB(sum googleauth.AccountSummary, authURL string) *tgbotapi.InlineKeyboardMarkup {
 	var kbRows [][]tgbotapi.InlineKeyboardButton
+	// The live link is the primary path to a signed-in Meet join: the
+	// user signs in inside the server's own browser and the server
+	// builds the profile/cookies itself. It goes FIRST, ahead of the
+	// OAuth row (OAuth only sets the display name). Manual cookie
+	// import stays below as the fallback.
+	kbRows = append(kbRows, []tgbotapi.InlineKeyboardButton{
+		tgbotapi.NewInlineKeyboardButtonData("🔗 Add Google profile (live link)", cbAccountAddProfile),
+	})
 	if sum.Connected {
 		var actionRow []tgbotapi.InlineKeyboardButton
 		if authURL != "" {
@@ -109,8 +117,13 @@ func accountHelpText() string {
 • Connecting your Google account only sets the display name the bot joins with (e.g. "Name (email)"). The bot still joins as a guest.
 • You can revoke access or disconnect your account at any time with <b>Disconnect Account</b>.
 
-<b>Joining Signed In — Google Cookie Import:</b>
-• The only way the bot joins Meet signed in is with your real browser session cookies, exported by you from your own logged-in browser.
+<b>Joining Signed In — Live Add-Profile Link (recommended):</b>
+• Tap <b>🔗 Add Google profile (live link)</b> in /account: the bot sends you a one-time link (valid 15 minutes).
+• Open it: you see the server's browser live and sign in to Google yourself, inside that browser — your password/2FA is typed by you there and is never stored or logged.
+• When Google accepts the sign-in, the server saves the session (same profile the Meet tab uses, plus the encrypted cookie jar), closes the browser, and the link dies. The bot confirms in Telegram who you signed in as.
+
+<b>Joining Signed In — Google Cookie Import (fallback):</b>
+• The only other way the bot joins Meet signed in is with your real browser session cookies, exported by you from your own logged-in browser.
 • In your browser: sign in to Google, export the cookies for google.com (e.g. with a "Get cookies.txt" / "Export Cookies" extension), then send the cookies.txt file here via <b>🍪 Import Google cookies</b> in /account (or paste its contents).
 • The bot keeps only .google.com / .meet.google.com cookies, checks that the session cookies (SID + HSID/SSID) are present and unexpired, and stores them encrypted (AES-256-GCM, 0600). Cookie values are never shown or logged.
 • The imported cookies are seeded into your own persistent browser profile, so the browser opens signed in as you and stays that way across sessions — the encrypted jar is re-seeded at every launch and stays the source of truth.

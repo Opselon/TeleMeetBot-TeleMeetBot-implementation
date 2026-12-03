@@ -118,6 +118,10 @@ type Bot struct {
 	set Settings
 	// gauth manages per-user Google Account profile cookies.
 	gauth *googleauth.Manager
+	// addProfileLink generates a one-time live add-profile link for a
+	// user (web.AddProfileService.CreateLink). Nil means the feature is
+	// unavailable on this installation.
+	addProfileLink func(userID int64) (string, time.Time, error)
 	// track is the per-user state tracker feeding the web dashboard. Nil is
 	// valid (tests); every update site is guarded.
 	track *userstate.Tracker
@@ -146,6 +150,13 @@ func WithSettings(st Settings) Option {
 // WithGoogleAuth attaches the per-user Google Account profile manager.
 func WithGoogleAuth(gauth *googleauth.Manager) Option {
 	return func(b *Bot) { b.gauth = gauth }
+}
+
+// WithAddProfileLink attaches the one-time live add-profile link
+// generator (web.AddProfileService.CreateLink). Without it the /account
+// card shows only the manual cookie-import fallback.
+func WithAddProfileLink(create func(userID int64) (string, time.Time, error)) Option {
+	return func(b *Bot) { b.addProfileLink = create }
 }
 
 // WithUserTracker attaches the per-user state tracker for the web dashboard.

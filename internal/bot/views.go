@@ -45,6 +45,10 @@ const (
 	// stored jar. Cookies — never OAuth — are what sign the Meet tab in.
 	cbAccountCookiesImport = "account:cookies:import"
 	cbAccountCookiesDelete = "account:cookies:delete"
+	// cbAccountAddProfile asks the bot for a one-time live add-profile
+	// link: the user signs into Google inside the server's own browser
+	// and the server builds the profile/cookies itself.
+	cbAccountAddProfile = "account:addprofile"
 )
 
 // stateEmoji maps engine states to dashboard emoji.

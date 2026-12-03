@@ -44,6 +44,13 @@ func WithGoogleAuth(gauth *googleauth.Manager, onConnected func(userID int64, em
 	}
 }
 
+// WithAddProfile attaches the live "add Google profile" link service.
+func WithAddProfile(svc *AddProfileService) Option {
+	return func(s *Server) {
+		s.addProfile = svc
+	}
+}
+
 // Server is the HTTP health surface.
 type Server struct {
 	addr            string
@@ -52,6 +59,7 @@ type Server struct {
 	server          *http.Server
 	gauth           *googleauth.Manager
 	onAuthConnected func(userID int64, email, name string)
+	addProfile      *AddProfileService
 }
 
 // New builds the server (not yet listening).
@@ -76,6 +84,16 @@ func (s *Server) handler() http.Handler {
 	})
 	if s.gauth != nil {
 		mux.HandleFunc("/auth/google/callback", s.googleCallback)
+	}
+	if s.addProfile != nil {
+		// Live add-profile link. This is NOT the OAuth callback: OAuth
+		// tokens cannot become first-party Google cookies, so this flow
+		// signs the user in inside the server's own browser instead.
+		mux.HandleFunc("/auth/add-profile", s.addProfile.handlePage)
+		mux.HandleFunc("/auth/add-profile/shot", s.addProfile.handleShot)
+		mux.HandleFunc("/auth/add-profile/input", s.addProfile.handleInput)
+		mux.HandleFunc("/auth/add-profile/status", s.addProfile.handleStatus)
+		mux.HandleFunc("/auth/add-profile/cancel", s.addProfile.handleCancel)
 	}
 	mux.HandleFunc("/", s.index)
 	return mux

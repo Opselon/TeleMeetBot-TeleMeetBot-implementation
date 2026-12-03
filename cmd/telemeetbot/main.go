@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -446,7 +447,44 @@ func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 	if err != nil {
 		return err
 	}
-	b := bot.New(api, cfg, eng, st, meetings, log, cfgPath, browserPath, errorText(browserErr), botOpts...)
+
+	// Live add-profile link (the primary signed-in path): a one-time
+	// link whose page shows the server's own browser, so the user signs
+	// into Google himself and the server builds the profile/cookies.
+	// It needs the engine (browser), the googleauth store (jar) and the
+	// bot (Telegram notify). If it cannot be built, only the link is
+	// disabled — the manual cookie import in /account keeps working.
+	// The completion callback runs async (after the browser closed), so
+	// it captures b (assigned below) rather than taking it as a param.
+	var b *bot.Bot
+	var addProfileSvc *web.AddProfileService
+	if gauth != nil {
+		if base := addProfileBaseURL(cfg); base != "" {
+			if svc, serr := web.NewAddProfileService(web.NewEngineAddProfileBackend(eng), base, log, func(userID int64, name, email string, cookies []byte) {
+				sum, err := gauth.SaveCookies(userID, cookies)
+				if err != nil {
+					log.Warnf("[PIPELINE:addprofile] user %d: store live profile failed: %v", userID, err)
+					if b != nil {
+						b.NotifyAddProfileFailed(userID)
+					}
+					return
+				}
+				if b != nil {
+					b.NotifyAddProfile(userID, name, email, sum.Count)
+				}
+			}); serr != nil {
+				log.Warnf("[PIPELINE:addprofile] live add-profile link unavailable: %v", serr)
+			} else {
+				addProfileSvc = svc
+				botOpts = append(botOpts, bot.WithAddProfileLink(addProfileSvc.CreateLink))
+				log.Infof("[PIPELINE:addprofile] live add-profile link enabled at %s/auth/add-profile", base)
+			}
+		} else {
+			log.Warnf("[PIPELINE:addprofile] live add-profile link unavailable: no public https base URL (set dash.public_base_url or google.redirect_url)")
+		}
+	}
+
+	b = bot.New(api, cfg, eng, st, meetings, log, cfgPath, browserPath, errorText(browserErr), botOpts...)
 	if len(interrupted) > 0 {
 		b.Broadcast(fmt.Sprintf("⚠️ <b>Restarted</b>\n\n%d session(s) were interrupted by the previous shutdown and are no longer in their meetings.", len(interrupted)))
 	}
@@ -454,6 +492,9 @@ func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 	var webOpts []web.Option
 	if gauth != nil {
 		webOpts = append(webOpts, web.WithGoogleAuth(gauth, b.NotifyGoogleConnected))
+	}
+	if addProfileSvc != nil {
+		webOpts = append(webOpts, web.WithAddProfile(addProfileSvc))
 	}
 	healthSrv := web.New(cfg.Server.HealthAddr, b.Snapshot, log, webOpts...)
 	errCh := make(chan error, 2)
@@ -599,6 +640,20 @@ func errorText(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// addProfileBaseURL resolves the public https origin for the live
+// add-profile link: the dashboard's public base when set, else the
+// origin of the Google OAuth redirect URL (the same host Caddy serves
+// as googlemeet.legoten.com). "" means the link stays disabled.
+func addProfileBaseURL(cfg *config.Config) string {
+	if base := strings.TrimSpace(cfg.Dash.PublicBaseURL); base != "" {
+		return strings.TrimSuffix(base, "/")
+	}
+	if u, err := url.Parse(strings.TrimSpace(cfg.Google.RedirectURL)); err == nil && u.Scheme == "https" && u.Host != "" {
+		return "https://" + u.Host
+	}
+	return ""
 }
 
 var _ = health.FormatUptime
