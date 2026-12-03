@@ -63,6 +63,23 @@ const (
 	maxMeetingConfirmChecks = 4
 )
 
+// Botcheck pacing: Google's browser-verification interstitial used to be a
+// pure wait until the 5-minute host deadline, which then blamed the host
+// gate for a stall no host could ever clear. A botcheck that does not
+// resolve is either transient (a reload clears it) or terminal (the browser
+// will never verify from this network) — so a continuous botcheck episode
+// gets botcheckPatience, then one reopenMeet and a fresh episode, up to
+// botcheckMaxReloads reloads, and then the join fails fast with an honest
+// browser-verification error. The patience is a var, not a const, so tests
+// can shrink it; production stays at ~75s per episode. The reload budget
+// is deliberately smaller than the join timeout's: with the default 120s
+// join timeout the loop typically reloads once and then hits the deadline,
+// which the botcheck-only timeout error below also names honestly.
+var (
+	botcheckPatience   = 75 * time.Second
+	botcheckMaxReloads = 3
+)
+
 // clickRetryWait returns how long a prejoin click may stay unconfirmed before
 // another click is justified. "Ask to join" registers a knock server-side and
 // may be throttled by Meet, so knocks are retried on a wider cadence than the
@@ -114,22 +131,27 @@ type Session struct {
 	// the session into an inconsistent state.
 	stopOnce sync.Once
 
-	mu       sync.RWMutex
-	state    string
-	detail   string
-	errMsg   string
-	paused   bool
-	muted    bool
-	volume   int
-	rate     float64
-	title    string
-	cur      float64
-	dur      float64
-	created  time.Time
-	joined   time.Time
-	ended    time.Time
-	mediaErr string
-	audioRep AudioTrackReport
+	mu     sync.RWMutex
+	state  string
+	detail string
+	errMsg string
+	paused bool
+	muted  bool
+	volume int
+	rate   float64
+	title  string
+	cur    float64
+	dur    float64
+	// lastGoodPos is the last position the watchdog saw on healthy CONTENT
+	// (never an ad slot, never a frozen player). A recovery reload resumes
+	// from here instead of restarting the video from the beginning.
+	// Guarded by mu.
+	lastGoodPos float64
+	created     time.Time
+	joined      time.Time
+	ended       time.Time
+	mediaErr    string
+	audioRep    AudioTrackReport
 
 	// seekMu serializes seek calls on one session: rapid button presses
 	// (and a seek racing a switch) must not interleave their
@@ -1391,6 +1413,9 @@ func (s *Session) watch() {
 	recoveries := 0
 	deadPolls := 0
 	stalled := 0
+	// healthGate is the two-consecutive-samples rule: one bad health read
+	// (an ad swap, a slow eval) must never cost a reload.
+	var healthGate mediaHealthGate
 	lastCur := -1.0
 	exhaustedLogged := false
 	// Publishing watchdog: Meet's DOM can claim a share while its outbound
@@ -1495,19 +1520,41 @@ func (s *Session) watch() {
 		if s.snapshotState() == StateStreaming && time.Since(lastMediaCheck) >= 10*time.Second {
 			lastMediaCheck = time.Now()
 			reason := ""
-			if stalled >= 3 {
-				reason = fmt.Sprintf("playback position frozen for %ds", stalled*2)
-			}
+			mediaBad := false
+			adPlaying := false
+			var healthState MediaState
 			if h, st2, _ := s.mediaHealth(); h != "" {
+				mediaBad = true
 				reason = h
 				if st2.Consent {
 					s.log.Warnf("[PIPELINE:recovery] session %s: consent wall mid-stream (%s): %s", s.ID, st2.Surface, st2.describe())
 				}
+			} else {
+				healthState = st2
+				adPlaying = st2.Ad
+				if adPlaying {
+					// The main video's position is frozen for the whole ad
+					// break by design; that is not a stall.
+					stalled = 0
+				}
 			}
-			switch {
-			case reason == "":
+			if reason == "" && stalled >= 3 && !adPlaying {
+				reason = fmt.Sprintf("playback position frozen for %ds", stalled*2)
+			}
+			// One bad sample never recovers on its own: an ad swap looks
+			// exactly like a dead player for one sample. A frozen position
+			// is already 3 samples confirmed, so it counts as bad at once.
+			verdict := healthGate.observe(mediaBad || reason != "", adPlaying)
+			if stalled >= 3 && !adPlaying {
+				verdict = healthBad
+			}
+			switch verdict {
+			case healthClean:
 				recoveries = 0
 				exhaustedLogged = false
+				// A clean sample is the only one that may move the resume
+				// point: positions read during an ad are the ad's timeline.
+				s.saveGoodPos(healthState.Current)
 				// Healthy again: whatever phase a previous failure recorded, a
 				// verified-healthy stream is not "failed" anymore. Restore the
 				// transport-truthful phase. (The phase was preserved across the
@@ -1521,39 +1568,47 @@ func (s *Session) watch() {
 						s.setPhase(PhaseBrowser, "", "playback recovered, playing the remote URL")
 					}
 				}
-			case recoveries >= maxMediaRecoveries:
-				if !exhaustedLogged {
-					exhaustedLogged = true
-					s.log.Errorf("[PIPELINE:recovery] session %s: %s; %d recovery attempts already failed — share left up, run `--media-probe <link>` for the media diagnostics", s.ID, reason, recoveries)
-					s.setDetail("[6/6] Media unhealthy: " + reason)
-					// Recovery is exhausted: the media is not playing and will
-					// not repair itself. Record the failure honestly, with a
-					// user message that says the meeting survives and what the
-					// user can still do.
-					s.setPhaseFailedWith("browser", PhaseFailed, classifyHealthCode(reason),
-						"The media stopped playing and automatic recovery couldn't fix it. The meeting is still live — use 🔀 Switch media to try another link.",
-						"recovery exhausted: "+reason)
-				}
-			case time.Since(lastRecovery) >= 20*time.Second:
-				recoveries++
-				lastRecovery = time.Now()
-				stalled = 0
-				// A recovery attempt is in flight: record it so the card can
-				// say "recovering" instead of hiding the outage, and so a
-				// user who sees a frozen stream knows the engine is on it.
-				// The previous phase's reason is kept in the detail so the
-				// operator log retains what is being recovered from.
-				prevDetail := s.PhaseDetailReason()
-				s.setPhase(PhaseRecovering, "The media hiccuped — repairing playback without leaving the meeting…", "recovering: "+reason+"; was: "+prevDetail)
-				if rerr := s.recoverMedia(reason); rerr != nil {
-					s.log.Errorf("[PIPELINE:recovery] session %s: attempt %d failed: %v", s.ID, recoveries, rerr)
-					s.setDetail("[6/6] Media recovery failed: " + rerr.Error())
-					// This attempt failed but more are allowed: keep the
-					// recovering phase (the engine is still trying) and give
-					// the user the reason this attempt lost.
-					s.setPhase(PhaseRecovering, "The media hiccuped — still trying to repair playback…", "recovery attempt "+fmt.Sprint(recoveries)+" failed: "+rerr.Error())
-				} else {
-					lastCur = -1
+			case healthAd:
+				// Healthy only because an ad is playing: wait it out. The
+				// recovery counter is deliberately NOT reset — a recovery
+				// that lands on an ad must not buy a fresh budget.
+			case healthUnconfirmed:
+				s.log.Debugf("[PIPELINE:recovery] session %s: first bad sample (%s); waiting for confirmation before recovering", s.ID, reason)
+			case healthBad:
+				if recoveries >= maxMediaRecoveries {
+					if !exhaustedLogged {
+						exhaustedLogged = true
+						s.log.Errorf("[PIPELINE:recovery] session %s: %s; %d recovery attempts already failed — share left up, run `--media-probe <link>` for the media diagnostics", s.ID, reason, recoveries)
+						s.setDetail("[6/6] Media unhealthy: " + reason)
+						// Recovery is exhausted: the media is not playing and will
+						// not repair itself. Record the failure honestly, with a
+						// user message that says the meeting survives and what the
+						// user can still do.
+						s.setPhaseFailedWith("browser", PhaseFailed, classifyHealthCode(reason),
+							"The media stopped playing and automatic recovery couldn't fix it. The meeting is still live — use 🔀 Switch media to try another link.",
+							"recovery exhausted: "+reason)
+					}
+				} else if time.Since(lastRecovery) >= 20*time.Second {
+					recoveries++
+					lastRecovery = time.Now()
+					stalled = 0
+					// A recovery attempt is in flight: record it so the card can
+					// say "recovering" instead of hiding the outage, and so a
+					// user who sees a frozen stream knows the engine is on it.
+					// The previous phase's reason is kept in the detail so the
+					// operator log retains what is being recovered from.
+					prevDetail := s.PhaseDetailReason()
+					s.setPhase(PhaseRecovering, "The media hiccuped — repairing playback without leaving the meeting…", "recovering: "+reason+"; was: "+prevDetail)
+					if rerr := s.recoverMedia(reason); rerr != nil {
+						s.log.Errorf("[PIPELINE:recovery] session %s: attempt %d failed: %v", s.ID, recoveries, rerr)
+						s.setDetail("[6/6] Media recovery failed: " + rerr.Error())
+						// This attempt failed but more are allowed: keep the
+						// recovering phase (the engine is still trying) and give
+						// the user the reason this attempt lost.
+						s.setPhase(PhaseRecovering, "The media hiccuped — still trying to repair playback…", "recovery attempt "+fmt.Sprint(recoveries)+" failed: "+rerr.Error())
+					} else {
+						lastCur = -1
+					}
 				}
 			}
 		}
@@ -1833,6 +1888,11 @@ func (s *Session) openMeet() error {
 	}
 	_ = p.WaitLoad()
 	s.setLastMeetLoad()
+	// Bring the Meet tab to the front: a backgrounded tab's page work stalls
+	// in headless Chrome, and the media leg's activation leaves this tab
+	// backgrounded. Only the botcheck case used to activate — the prejoin
+	// screen needs the same treatment from the first observation.
+	s.activateMeetTab()
 	// Meet is a SPA: give it a beat to start rendering. The join loop's
 	// event-driven observer (meetStageWait) notices the prejoin screen the
 	// moment it appears, so this only needs to cover the blank page.
@@ -1906,6 +1966,33 @@ func (s *Session) joinMeeting() error {
 	meetingConfirmed := false
 	confirmChecks := 0
 
+	// Botcheck episode bookkeeping. A botcheck episode is one continuous
+	// run of botcheck observations; it ends when the page leaves botcheck
+	// (resolved) or when the loop reloads the page and starts a fresh
+	// episode. botcheckOnly stays true until any decisive non-botcheck
+	// stage is seen — it is what keeps a botcheck-only timeout honest
+	// (see the timeout error below): a stall that was only ever the
+	// browser check must never be reported as the host gate.
+	var botcheckSince time.Time
+	botcheckReloads := 0
+	botcheckDiagDone := false
+	botcheckOnly := true
+
+	// Lobby knock bookkeeping. A knock can be dropped server-side — the
+	// lobby then never admits, and the old loop waited it out until the
+	// host deadline. The lobby is re-requested on the same backoff cadence
+	// as blocked (computeReloadInterval, starting at the 6s step so a
+	// knock that admits in a few seconds is never cut off by an early
+	// reload): reopenMeet returns to the prejoin screen, the loop knocks
+	// again, and the "bot knocked" card text is kept throughout.
+	var lobbySince time.Time
+	lobbyReloads := 0
+
+	// Prejoin entry bookkeeping: mutePrejoinDevices runs once per prejoin
+	// entry, not every poll iteration between fill and click — re-muting
+	// every ~1s is pure CDP churn, and the tab is activated on entry too.
+	prejoinEntered := false
+
 	computeReloadInterval := func(attempts int) time.Duration {
 		var base time.Duration
 		switch {
@@ -1939,6 +2026,23 @@ func (s *Session) joinMeeting() error {
 		if stage != lastStage {
 			lastStage = stage
 			s.log.Infof("session %s: meet stage=%s %q", s.ID, stage, info)
+		}
+		// Per-stage episode trackers reset the moment the page leaves the
+		// stage; a decisive stage other than botcheck also ends the
+		// "botcheck-only" stall story for the timeout error.
+		if stage != "botcheck" {
+			botcheckSince = time.Time{}
+			botcheckDiagDone = false
+		}
+		if stage != "lobby" {
+			lobbySince = time.Time{}
+		}
+		if stage != "prejoin" {
+			prejoinEntered = false
+		}
+		switch stage {
+		case "meeting", "lobby", "blocked", "login", "prejoin":
+			botcheckOnly = false
 		}
 		switch stage {
 		case "meeting":
@@ -1982,8 +2086,28 @@ func (s *Session) joinMeeting() error {
 			// must tap Admit. Say exactly that, or the operator reads
 			// "waiting for host" as a stuck bot.
 			s.setState(StateWaitingForAdmission, "[4/6] The bot knocked — tap Admit in your meeting to let it in")
-			pace = lobbyPollInterval
-			s.logHostWait(&lastWaitNote, "lobby", "knocked, waiting for the host to admit it", 0, hostWaitStarted)
+			// A knock can be dropped: the lobby then never admits, and
+			// waiting it out until the host deadline strands the bot.
+			// Re-request entry on the blocked cadence — reopenMeet returns
+			// to the prejoin screen and the loop knocks again. The first
+			// reload waits out the 6s backoff step, so a knock that admits
+			// within a few seconds is never cut off by an early reload.
+			if lobbySince.IsZero() {
+				lobbySince = time.Now()
+			}
+			if waited := time.Since(lobbySince); waited >= computeReloadInterval(lobbyReloads+2) {
+				lobbyReloads++
+				s.log.Infof("[PIPELINE:meet] session %s: lobby never admitted after %s, re-requesting entry to knock again (attempt %d)",
+					s.ID, waited.Round(time.Second), lobbyReloads)
+				if err := s.reopenMeet(); err != nil {
+					return fmt.Errorf("reload the meeting page: %w", err)
+				}
+				lobbySince = time.Now()
+				pace = 2 * time.Second
+			} else {
+				pace = lobbyPollInterval
+				s.logHostWait(&lastWaitNote, "lobby", "knocked, waiting for the host to admit it", lobbyReloads, hostWaitStarted)
+			}
 		case "blocked":
 			if phrase := blockedFatalPhrase(info); phrase != "" {
 				return fmt.Errorf("cannot join this meeting: %s", phrase)
@@ -2072,30 +2196,74 @@ func (s *Session) joinMeeting() error {
 			// s-83495cdb, proven by reading the live tab's DOM: "Getting
 			// ready... System info will be sent to confirm you're not a
 			// bot"). It must not be read as the lobby: no knock was ever
-			// sent, so no admission can ever arrive. Dismiss the sign-in
-			// nudge ("Got it") and bring the Meet tab to the front — a
-			// backgrounded tab's page work stalls in headless Chrome (the
-			// media leg proved it), and the media tab's activation leaves
-			// this tab backgrounded — then wait for the check to resolve
-			// to the prejoin screen.
+			// sent, so no admission can ever arrive — and it must NOT
+			// start the host clock (extendWaitForHost): a botcheck stall
+			// blamed on the host gate is a lie the operator cannot act
+			// on. Dismiss the sign-in nudge ("Got it") and bring the Meet
+			// tab to the front — a backgrounded tab's page work stalls in
+			// headless Chrome (the media leg proved it), and the media
+			// tab's activation leaves this tab backgrounded.
+			//
+			// Bounded patience, then escalation: a continuous botcheck
+			// episode gets botcheckPatience; if it still has not resolved,
+			// reopenMeet starts a fresh episode (the check is often
+			// transient and clears on reload), up to botcheckMaxReloads
+			// reloads. Past that the join fails fast with an honest
+			// browser-verification error — never the host-gate text.
 			resetClick()
-			extendWaitForHost()
+			if botcheckSince.IsZero() {
+				botcheckSince = time.Now()
+			}
+			if !botcheckDiagDone {
+				botcheckDiagDone = true
+				s.log.Warnf("[PIPELINE:meet] session %s: browser-verification screen: %s", s.ID, s.dumpBotcheckDiagnostic())
+			}
 			if s.clickGotIt() {
 				s.log.Infof("[PIPELINE:meet] session %s: dismissed the sign-in prompt on the browser-verification screen", s.ID)
 			}
-			if meet := s.meetTab(); meet != nil {
-				if _, err := meet.Activate(); err != nil {
-					s.log.Warnf("[PIPELINE:meet] session %s: could not bring the Meet tab to the front: %v", s.ID, err)
+			s.activateMeetTab()
+			s.setState(StateWaitingForAdmission, "[4/6] Google is checking the browser — waiting for verification to clear…")
+			if waited := time.Since(botcheckSince); waited >= botcheckPatience {
+				if botcheckReloads < botcheckMaxReloads {
+					botcheckReloads++
+					s.log.Infof("[PIPELINE:meet] session %s: browser verification unresolved after %s, reloading the meeting page (attempt %d/%d)",
+						s.ID, waited.Round(time.Second), botcheckReloads, botcheckMaxReloads)
+					if err := s.reopenMeet(); err != nil {
+						return fmt.Errorf("reload the meeting page: %w", err)
+					}
+					botcheckSince = time.Now()
+					botcheckDiagDone = false
+					pace = 2 * time.Second
+				} else {
+					s.log.Warnf("[PIPELINE:meet] session %s: browser verification still unresolved after %d reloads: %s",
+						s.ID, botcheckReloads, s.dumpBotcheckDiagnostic())
+					return fmt.Errorf("meet join failed: Google's browser verification (\"confirm you're not a bot\") never resolved after %d page reloads and %s — the browser could not be verified from this network; retry later or from a non-datacenter network. no knock was ever sent and no host admission was awaited, so this is not a host-admission wait", botcheckReloads, time.Since(botcheckSince).Round(time.Second))
 				}
+			} else {
+				pace = 2 * time.Second
+				s.logHostWait(&lastWaitNote, "botcheck", "browser verification running, waiting for the prejoin screen", botcheckReloads, botcheckSince)
 			}
-			s.setState(StateWaitingForAdmission, "[4/6] Google is checking the browser — waiting for the meeting to open…")
-			pace = 2 * time.Second
-			s.logHostWait(&lastWaitNote, "botcheck", "browser verification running, waiting for the prejoin screen", 0, hostWaitStarted)
 		case "prejoin":
 			s.setState(StateJoining, "[4/6] Prejoin screen: preparing and joining")
-			s.fillGuestName()
-			s.mutePrejoinDevices()
-			if !clickAt.IsZero() && unlandedClicks >= maxPrejoinClicks {
+			// Entry work, once per prejoin observation run: bring the tab
+			// to the front (openMeet already did, but a reload or a
+			// backgrounded tab can undo it) and mute the devices. Muting
+			// every iteration between fill and click was pure CDP churn.
+			if !prejoinEntered {
+				prejoinEntered = true
+				s.activateMeetTab()
+				s.mutePrejoinDevices()
+			}
+			// The name field gates the Join button: Meet keeps it disabled
+			// while the field is empty, and clickJoin skips disabled
+			// buttons — so a failed fill must NOT be followed by a click,
+			// or the loop spins in prejoin forever clicking nothing. A
+			// page with no name field at all (knock-only prejoin) is not
+			// a fill failure and still clicks.
+			if filled, namePresent := s.fillGuestNameDetailed(); namePresent && !filled {
+				s.log.Warnf("[PIPELINE:meet] session %s: guest name field is present but could not be filled; not clicking Join", s.ID)
+				pace = 900 * time.Millisecond
+			} else if !clickAt.IsZero() && unlandedClicks >= maxPrejoinClicks {
 				// The page swallowed click after click; only a full reload can
 				// move it forward.
 				s.log.Infof("[PIPELINE:meet] session %s: %d join clicks never left the prejoin screen, reloading the page", s.ID, unlandedClicks)
@@ -2133,6 +2301,16 @@ func (s *Session) joinMeeting() error {
 		if err := s.ctxSleep(pace); err != nil {
 			return err
 		}
+	}
+	// The stall was botcheck-only (or the loop is still sitting on the
+	// verification screen): the browser check never resolved, no knock was
+	// ever sent, and no host admission was ever awaited — so the error
+	// must name browser verification, never the host gate. A host-gate
+	// error here would send the operator to chase a host who cannot help.
+	// botcheckOnly alone is not enough: a page that never classified at
+	// all (unknown throughout) never showed the check either.
+	if lastStage == "botcheck" || (botcheckOnly && botcheckReloads > 0) {
+		return fmt.Errorf("meet join timed out after %s: Google's browser verification never resolved (browser verification stalled; last stage=%s, reloads=%d). no knock was sent and no host admission was awaited — retry later or from a non-datacenter network", timeout, lastStage, botcheckReloads)
 	}
 	if !hostWaitStarted.IsZero() {
 		return fmt.Errorf("timed out waiting %s for the meeting to accept guests: Google's host gate refused every entry attempt (no one can join a meeting unless invited or admitted by the host). the meeting opener must be inside the call with the account that created the link — the bot joins automatically the moment the room opens. if the room is already open, connect a Google account via /account: Meet sometimes refuses guests that are not signed in", deadline.Sub(hostWaitStarted).Round(time.Second))
@@ -2336,7 +2514,20 @@ func (s *Session) playMedia() error {
 		}
 		s.mu.Unlock()
 	}
-	rep, err := ensurePlayback(media, s.log, 1.0, 20*time.Second)
+	// YouTube keeps its own persisted volume per profile and the bot never
+	// set it, so a stream could start quiet for no visible reason. Set it
+	// explicitly to full and log what the player reports back.
+	if s.MediaKind == MediaYouTube {
+		if vst, verr := s.mediaAction("volume", 100); verr != nil {
+			s.log.Warnf("[PIPELINE:playback] session %s: could not set YouTube volume to 100: %v", s.ID, verr)
+		} else {
+			s.mu.Lock()
+			s.volume = int(vst.Volume*100 + 0.5)
+			s.mu.Unlock()
+			s.log.Infof("[PIPELINE:playback] session %s: YouTube volume set to 100 (player reports %d%%)", s.ID, int(vst.Volume*100+0.5))
+		}
+	}
+	rep, err := ensurePlayback(media, s.log, 1.0, 20*time.Second, false)
 	s.mu.Lock()
 	s.cur, s.dur, s.paused = rep.Current, rep.Duration, rep.Paused
 	s.mediaErr = rep.DrawErr
@@ -2470,7 +2661,7 @@ func (s *Session) RestartMedia() error {
 		return errors.New("media page is not available")
 	}
 	s.setState(StateJoining, "restarting media")
-	if err := s.reopenMedia(); err != nil {
+	if err := s.reopenMedia(false); err != nil {
 		return err
 	}
 	if err := s.playMedia(); err != nil {
@@ -2480,16 +2671,60 @@ func (s *Session) RestartMedia() error {
 	return nil
 }
 
-// reopenMedia navigates the media tab again.
-func (s *Session) reopenMedia() error {
+// resumePos is the position a recovery reload should resume from: the last
+// known-good content position, falling back to the last observed position
+// when no clean sample was ever recorded.
+func (s *Session) resumePos() float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastGoodPos > 0 {
+		return s.lastGoodPos
+	}
+	return s.cur
+}
+
+// saveGoodPos records a position observed on healthy content. Positions read
+// while an ad owns the player are the ad's timeline, not the video's, and
+// must never become the resume point.
+func (s *Session) saveGoodPos(pos float64) {
+	if pos <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.lastGoodPos = pos
+	s.mu.Unlock()
+}
+
+// reopenMedia navigates the media tab again. With resume=true it seeks back
+// to the last known-good position (a couple of seconds earlier, so the
+// participant rejoins mid-sentence instead of mid-word) once the tab is
+// ready again; a restart from the beginning passes resume=false. A refused
+// seek (live source, unseekable player) or an ad playing after the reload
+// only warns — the recovery still counts, the video just starts earlier.
+func (s *Session) reopenMedia(resume bool) error {
 	media := s.mediaTab()
 	if media == nil {
 		return errors.New("media page is not available")
 	}
+	saved := s.resumePos()
 	if err := s.navigateMediaTab(media, s.MediaURL, s.MediaKind); err != nil {
 		return err
 	}
-	return s.prepareMedia(media)
+	if err := s.prepareMedia(media); err != nil {
+		return err
+	}
+	if resume && saved > 2 {
+		if s.adPlaying() {
+			s.log.Infof("[PIPELINE:recovery] session %s: resume seek deferred — an ad is playing after the reload (was at %.1fs)", s.ID, saved)
+		} else if rep, err := s.SeekTo(saved - 2); err != nil {
+			s.log.Warnf("[PIPELINE:recovery] session %s: resume seek to %.1fs failed: %v (playing from the start instead)", s.ID, saved-2, err)
+		} else if rep.OK {
+			s.log.Infof("[PIPELINE:recovery] session %s: resumed at %.1fs (was at %.1fs before the reload)", s.ID, rep.After, saved)
+		} else {
+			s.log.Warnf("[PIPELINE:recovery] session %s: resume seek to %.1fs refused: %s", s.ID, saved-2, rep.Error)
+		}
+	}
+	return nil
 }
 
 // navigateMediaTab points the existing media tab at target. The share follows

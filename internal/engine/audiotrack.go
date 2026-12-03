@@ -38,8 +38,9 @@ import (
 //    payloads inside track.id).
 // 2. Parse authoritative captions metadata (defaultAudioTrackIndex, videoDetails.audioLanguage).
 // 3. Support requested language modes:
-//    - "fa": Persian (Default) — selects Persian track if available; falls back to
-//      the creator's Original audio if Persian is unavailable, with clear explanation.
+//    - "fa": Persian (Default) — selects a non-dubbed Persian track if one
+//      exists; falls back to the creator's Original audio, and only to an
+//      auto-dubbed Persian track when no original exists (said out loud).
 //    - "en": English — selects English track (preferring original if source was English).
 //    - "orig": Original audio — selects the creator's source language, strictly rejecting auto-dubs.
 //    - "auto": Auto / best available — prefers Persian if present, else original audio.
@@ -638,17 +639,34 @@ func audioTracksJS(reqLang string, apply bool) string {
   let fallback = "";
 
   if (REQ_LANG === "fa") {
-    // 1. Search for Persian track
-    const persian = tracks.find((t) => t.lang === "fa" ||
-                                       t.name.toLowerCase().includes("persian") ||
-                                       t.name.toLowerCase().includes("farsi") ||
-                                       t.name.includes("فارسی"));
+    // 1. A real (non-dubbed) Persian track first. YouTube's auto-dubbed
+    // Persian is an AI voice over the original — it must never win over
+    // the creator's own audio just because it matches the language tag.
+    const isPersian = (t) => t.lang === "fa" ||
+                              t.name.toLowerCase().includes("persian") ||
+                              t.name.toLowerCase().includes("farsi") ||
+                              t.name.includes("فارسی");
+    const persian = tracks.find((t) => !t.isAutoDubbed && isPersian(t));
+    const persianDub = tracks.find((t) => t.isAutoDubbed && isPersian(t));
     if (persian) {
       target = persian;
       step("target-persian-available");
+    } else if (original) {
+      // 2. Deterministic fallback to Original audio. When a Persian track
+      // exists but only as an auto-dub, say so: the user asked for Persian
+      // and deserves to know why they got the original instead.
+      target = original;
+      fallback = persianDub
+        ? "Persian audio is only available as an auto-dubbed track on this video; fell back to original audio (" + (target ? target.name : "source") + ")"
+        : "Persian audio unavailable on this video; fell back to original audio (" + (target ? target.name : "source") + ")";
+      step("target-persian-fallback-original");
+    } else if (persianDub) {
+      // 3. Auto-dubbed Persian only when nothing else exists — and say so.
+      target = persianDub;
+      fallback = "Persian audio is only available as an auto-dubbed track on this video; using it (no original audio found)";
+      step("target-persian-autodub-only");
     } else {
-      // 2. Deterministic fallback to Original audio
-      target = original || tracks[0];
+      target = tracks[0];
       fallback = "Persian audio unavailable on this video; fell back to original audio (" + (target ? target.name : "source") + ")";
       step("target-persian-fallback-original");
     }
@@ -678,14 +696,20 @@ func audioTracksJS(reqLang string, apply bool) string {
       step("target-original-unresolved");
     }
   } else if (REQ_LANG === "auto") {
-    // Best available: Persian if present, else original
-    const persian = tracks.find((t) => t.lang === "fa");
+    // Best available: non-dubbed Persian if present, else original, else an
+    // auto-dubbed Persian only when nothing else exists (said out loud).
+    const persian = tracks.find((t) => !t.isAutoDubbed && t.lang === "fa");
+    const persianDub = tracks.find((t) => t.isAutoDubbed && t.lang === "fa");
     if (persian) {
       target = persian;
       step("target-auto-persian");
     } else if (original) {
       target = original;
       step("target-auto-original");
+    } else if (persianDub) {
+      target = persianDub;
+      fallback = "Persian audio is only available as an auto-dubbed track on this video; using it (no original audio found)";
+      step("target-auto-persian-autodub-only");
     } else {
       target = tracks[0];
       step("target-auto-first");
@@ -862,7 +886,9 @@ func cycleToReport(kind MediaKind, reqLang string, c audioTrackCycle, attempts i
 // English, Original, or Auto) for YouTube videos whenever multiple tracks are available.
 //
 // Invariants:
-//   - If Persian ("fa") is requested and a Persian track exists, plays Persian.
+//   - If Persian ("fa") is requested and a non-dubbed Persian track exists,
+//     plays it. An auto-dubbed Persian track never beats the original: it
+//     is used only when no original exists, and the fallback says so.
 //   - If Persian is requested and unavailable, deterministically falls back to
 //     the creator's Original audio track (never silently keeping auto-dubbed English),
 //     and explains the fallback in FallbackReason.

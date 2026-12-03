@@ -198,7 +198,7 @@ func (b *Bot) handleMessage(m *tgbotapi.Message) {
 		case "queue":
 			b.queueCommand(chatID, userID, m.CommandArguments())
 		case "audiotrack", "audiolang", "lang", "language":
-			lang := b.st.GetUserAudioLang(userID)
+			lang := b.userSettings(userID).AudioLang
 			b.sendText(chatID, audioLangText(lang), audioLangKB(lang))
 		case "health":
 			b.sendHealth(chatID)
@@ -328,7 +328,8 @@ func (b *Bot) stepInput(chatID, userID int64, f *flow, text string) {
 		if strings.TrimSpace(f.media) != "" {
 			f.step = stepNone
 			b.setFlow(userID, f)
-			userLang := b.st.GetUserAudioLang(userID)
+			u := b.userSettings(userID)
+			userLang := u.AudioLang
 			kind := engine.MediaDirect
 			if items := b.getPending(userID); len(items) > 0 {
 				for _, it := range items {
@@ -340,7 +341,7 @@ func (b *Bot) stepInput(chatID, userID int64, f *flow, text string) {
 			}
 			f.mediaKind = string(kind)
 			guestName, _ := b.effectiveGuestName(userID)
-			b.sendText(chatID, confirmText(f.meet, f.media, kind, userLang, b.st.GetUserMediaMode(userID), b.userSettings(userID).QualityPolicy, guestName, b.hasGoogleAccount(userID)), confirmKB(userLang, b.st.GetUserMediaMode(userID), b.userSettings(userID).QualityPolicy, b.hasGoogleAccount(userID)))
+			b.sendText(chatID, confirmText(f.meet, f.media, kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID)))
 			return
 		}
 		f.step = stepMedia
@@ -386,9 +387,10 @@ func (b *Bot) applyWizardMedia(chatID, userID int64, f *flow, target engine.Medi
 	f.mediaKind = string(target.Kind)
 	f.step = stepNone
 	b.setFlow(userID, f)
-	userLang := b.st.GetUserAudioLang(userID)
+	u := b.userSettings(userID)
+	userLang := u.AudioLang
 	guestName, _ := b.effectiveGuestName(userID)
-	b.sendText(chatID, confirmText(f.meet, f.media, target.Kind, userLang, b.st.GetUserMediaMode(userID), b.userSettings(userID).QualityPolicy, guestName, b.hasGoogleAccount(userID)), confirmKB(userLang, b.st.GetUserMediaMode(userID), b.userSettings(userID).QualityPolicy, b.hasGoogleAccount(userID)))
+	b.sendText(chatID, confirmText(f.meet, f.media, target.Kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID)))
 }
 
 // applyQueueAdd consumes the queue-add flow: every link in the message is
@@ -533,9 +535,10 @@ func (b *Bot) startFlow(chatID, userID int64, args string) {
 		f.mediaKind = string(target.Kind)
 		f.step = stepNone
 		b.setFlow(userID, f)
-		userLang := b.st.GetUserAudioLang(userID)
+		u := b.userSettings(userID)
+		userLang := u.AudioLang
 		guestName, _ := b.effectiveGuestName(userID)
-		b.sendText(chatID, confirmText(f.meet, f.media, target.Kind, userLang, b.st.GetUserMediaMode(userID), b.userSettings(userID).QualityPolicy, guestName, b.hasGoogleAccount(userID)), confirmKB(userLang, b.st.GetUserMediaMode(userID), b.userSettings(userID).QualityPolicy, b.hasGoogleAccount(userID)))
+		b.sendText(chatID, confirmText(f.meet, f.media, target.Kind, userLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID)), confirmKB(userLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID)))
 		return
 	}
 	b.setFlow(userID, f)
@@ -595,6 +598,9 @@ func (b *Bot) launch(chatID, userID int64) {
 		// storage and the Google sign-in survive across sessions.
 		Owner: fmt.Sprintf("%d", userID),
 	})
+	// The effective mode is logged, not assumed: a mode the picker claimed to
+	// save but the launch never received was the whole Download-mode bug.
+	b.log.Infof("[PIPELINE:bot] launch session for user=%d: playMode=%q audioLang=%q", userID, req.PlayMode, req.AudioLang)
 	if len(f.queue) > 0 {
 		req.Queue = f.queue
 	}
@@ -741,27 +747,32 @@ func (b *Bot) handleCallback(ctx context.Context, q *tgbotapi.CallbackQuery) {
 	case data == cbAudioLang:
 		b.log.Infof("[PIPELINE:bot] action: audio language menu by user=%d chat=%d", userID, chatID)
 		_ = b.api.AnswerCallback(q.ID, "")
-		lang := b.st.GetUserAudioLang(userID)
+		lang := b.userSettings(userID).AudioLang
 		_ = b.api.Edit(chatID, msgID, audioLangText(lang), audioLangKB(lang))
 	case data == cbMediaMode:
 		b.log.Infof("[PIPELINE:bot] action: media mode menu by user=%d chat=%d", userID, chatID)
 		_ = b.api.AnswerCallback(q.ID, "")
-		_ = b.api.Edit(chatID, msgID, mediaModeText(b.st.GetUserMediaMode(userID)), mediaModeKB(b.st.GetUserMediaMode(userID)))
+		mode := b.userSettings(userID).MediaMode
+		_ = b.api.Edit(chatID, msgID, mediaModeText(mode), mediaModeKB(mode))
 	case strings.HasPrefix(data, "mode:"):
 		chosen := strings.TrimPrefix(data, "mode:")
 		b.log.Infof("[PIPELINE:bot] action: set media mode %q by user=%d chat=%d", chosen, userID, chatID)
-		if err := b.st.SetUserMediaMode(userID, chosen); err != nil {
-			b.log.Warnf("set media mode %d: %v", userID, err)
+		norm, toast := b.saveMediaMode(userID, chosen)
+		if toast != "" {
+			_ = b.api.AnswerCallback(q.ID, toast)
+		} else {
+			_ = b.api.AnswerCallback(q.ID, "Saved: "+engine.PlaybackModeDisplay(norm))
 		}
-		norm := b.st.GetUserMediaMode(userID)
-		_ = b.api.AnswerCallback(q.ID, "Saved: "+engine.PlaybackModeDisplay(norm))
 		_ = b.api.Edit(chatID, msgID, mediaModeText(norm), mediaModeKB(norm))
 	case strings.HasPrefix(data, "lang:"):
 		chosen := strings.TrimPrefix(data, "lang:")
 		b.log.Infof("[PIPELINE:bot] action: set audio lang %q by user=%d chat=%d", chosen, userID, chatID)
-		norm := engine.NormalizeAudioLang(chosen)
-		b.st.SetUserAudioLang(userID, norm)
-		_ = b.api.AnswerCallback(q.ID, "Saved: "+engine.AudioLangDisplayName(norm))
+		norm, toast := b.saveAudioLang(userID, engine.NormalizeAudioLang(chosen))
+		if toast != "" {
+			_ = b.api.AnswerCallback(q.ID, toast)
+		} else {
+			_ = b.api.AnswerCallback(q.ID, "Saved: "+engine.AudioLangDisplayName(norm))
+		}
 		_ = b.api.Edit(chatID, msgID, audioLangText(norm), audioLangKB(norm))
 	case data == cbEditMeet || data == cbEditMedia || data == cbResumeDraft:
 		b.log.Infof("[PIPELINE:workflow] callback %q by user=%d chat=%d", data, userID, chatID)

@@ -98,6 +98,53 @@ func (b *Bot) applyUserSetting(userID int64, apply func(ctx context.Context) (st
 	return u, ""
 }
 
+// saveMediaMode persists the media mode in the one authoritative store
+// (SQLite when available, the legacy JSON store otherwise) and returns the
+// value that was actually saved plus a failure toast ("" on success). The
+// toast the user sees always names the saved value, never a stale one: the
+// old handler wrote only the legacy store while the launch path read SQLite,
+// so the toast said "Saved: Download & Stream" while the engine still got
+// "browser".
+func (b *Bot) saveMediaMode(userID int64, mode string) (string, string) {
+	norm := engine.NormalizePlaybackMode(mode)
+	if b.set != nil {
+		u, toast := b.applyUserSetting(userID, func(ctx context.Context) (store.UserSettings, error) {
+			return b.set.SetMediaMode(ctx, userID, norm)
+		})
+		if toast != "" {
+			return u.MediaMode, toast
+		}
+		// Keep the legacy store in sync so a downgrade does not resurrect a
+		// stale mode; the SQLite value is authoritative either way.
+		_ = b.st.SetUserMediaMode(userID, u.MediaMode)
+		return u.MediaMode, ""
+	}
+	if err := b.st.SetUserMediaMode(userID, norm); err != nil {
+		b.log.Warnf("set media mode %d: %v", userID, err)
+		return b.st.GetUserMediaMode(userID), truncate(err.Error(), 120)
+	}
+	return b.st.GetUserMediaMode(userID), ""
+}
+
+// saveAudioLang is saveMediaMode for the audio language: one authoritative
+// store, the saved value (not the requested one) back to the caller, and a
+// failure toast instead of a false "Saved".
+func (b *Bot) saveAudioLang(userID int64, lang string) (string, string) {
+	norm := engine.NormalizeAudioLang(lang)
+	if b.set != nil {
+		u, toast := b.applyUserSetting(userID, func(ctx context.Context) (store.UserSettings, error) {
+			return b.set.SetAudioLang(ctx, userID, norm)
+		})
+		if toast != "" {
+			return u.AudioLang, toast
+		}
+		_ = b.st.SetUserAudioLang(userID, u.AudioLang)
+		return u.AudioLang, ""
+	}
+	b.st.SetUserAudioLang(userID, norm)
+	return b.st.GetUserAudioLang(userID), ""
+}
+
 // settingsScreenText renders the per-user preferences screen. Every value
 // shown is the saved value, so a failed write is visible immediately.
 func settingsScreenText(u store.UserSettings) string {

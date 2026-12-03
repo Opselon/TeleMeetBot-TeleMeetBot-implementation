@@ -164,10 +164,10 @@ func TestIntegrationPresentationSurvivesLateConsentWall(t *testing.T) {
 	} else {
 		t.Logf("surface: %s", fit.describe())
 	}
-	if _, err := waitMediaReady(media, testLogger{t}, 25*time.Second); err != nil {
+	if _, err := waitMediaReady(media, testLogger{t}, 25*time.Second, false); err != nil {
 		t.Fatalf("media never got ready: %v", err)
 	}
-	rep, err := ensurePlayback(media, testLogger{t}, 1.0, 20*time.Second)
+	rep, err := ensurePlayback(media, testLogger{t}, 1.0, 20*time.Second, false)
 	if err != nil {
 		t.Fatalf("playback: %v", err)
 	}

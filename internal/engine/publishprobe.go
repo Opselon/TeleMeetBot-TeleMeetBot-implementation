@@ -63,6 +63,17 @@ type PublishReport struct {
 	RemoteBlackRatio float64 `json:"remoteBlackRatio"`
 	RemoteFrames     int     `json:"remoteFrames"`
 
+	// Audio leg: the same outbound-rtp / media-source rows the session
+	// watchdog logs, so the probe proves audio is not just captured but
+	// encoded and sent (the loopback fixture plays a quiet oscillator, so
+	// the tab always has an audio track to capture).
+	AudioLabel       string  `json:"audioLabel"`
+	AudioTrackState  string  `json:"audioTrackState"`
+	AudioBytesSent   float64 `json:"audioBytesSent"`
+	AudioBytesPerSec float64 `json:"audioBytesPerSec"`
+	AudioCodec       string  `json:"audioCodec"`
+	AudioLevel       float64 `json:"audioLevel"` // media-source audioLevel (0..1)
+
 	// Cost of the measured window (whole container cgroup, so it includes the
 	// browser processes): CPU seconds, % of one core, and anonymous RSS.
 	CPUSeconds float64 `json:"cpuSeconds"`
@@ -88,11 +99,12 @@ func (r PublishReport) Pass() bool {
 
 // describe renders the report as one structured log line.
 func (r PublishReport) Describe() string {
-	return fmt.Sprintf("stage=%s label=%q track=%s %dx%d@%.0f capture=%.1ffps enc=%.0ff(%0.1ffps) bytes=%0.0fB/s key=%0.0f encoder=%q qlim=%q src=%.0ff/%0.1ffps %dx%d recv=%.0f/%0.0f remote=mean%.1f delta%.2f black%.0f%% tr=%s codec=%s ice=%s conn=%s err=%q",
+	return fmt.Sprintf("stage=%s label=%q track=%s %dx%d@%.0f capture=%.1ffps enc=%.0ff(%0.1ffps) bytes=%0.0fB/s key=%0.0f encoder=%q qlim=%q src=%.0ff/%0.1ffps %dx%d recv=%.0f/%0.0f audio=%q/%s %.0fB/s codec=%q level=%.2f remote=mean%.1f delta%.2f black%.0f%% tr=%s codec=%s ice=%s conn=%s err=%q",
 		r.Stage, r.Label, r.TrackState, r.Width, r.Height, r.FrameRate,
 		r.CaptureFPS, r.EncFrames, r.EncFPS, r.BytesPerSec, r.KeyFrames,
 		r.EncoderImpl, r.QualityLimit, r.MediaSrcFrames, r.MediaSrcFPS,
 		r.MediaSrcWidth, r.MediaSrcHeight, r.ReceiverFrames, r.ReceiverDecoded,
+		r.AudioLabel, r.AudioTrackState, r.AudioBytesPerSec, r.AudioCodec, r.AudioLevel,
 		r.RemoteMean, r.RemoteDelta, r.RemoteBlackRatio*100,
 		r.TrDirection, r.SendCodec, r.ICEState, r.ConnState, r.Error)
 }
@@ -179,7 +191,7 @@ func PublishProbe(ctx context.Context, browserCfg BrowserConfig, meet MeetOption
 		if _, perr := mediaPage.Timeout(6 * time.Second).Eval(mediaControlJS("unmute", 0)); perr != nil {
 			log.Debugf("[PIPELINE:publish] unmute: %v", perr)
 		}
-		if ver, perr := ensurePlayback(mediaPage, log, 1.0, 20*time.Second); perr != nil {
+		if ver, perr := ensurePlayback(mediaPage, log, 1.0, 20*time.Second, false); perr != nil {
 			log.Warnf("[PIPELINE:publish] playback not verified on the capture target: %v", perr)
 		} else {
 			log.Infof("[PIPELINE:publish] capture target playing: %s", ver.describe())

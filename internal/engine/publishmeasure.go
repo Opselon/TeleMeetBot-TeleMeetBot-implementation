@@ -13,6 +13,7 @@ func publishMeasureJS() string {
     encFrames: 0, encFps: 0, bytesSent: 0, bytesPerSec: 0, keyFrames: 0, encoderImpl: "", qualityLimitation: "",
     mediaSrcFrames: 0, mediaSrcFps: 0, mediaSrcWidth: 0, mediaSrcHeight: 0,
     recvFrames: 0, recvDecoded: 0, transceiverDirection: "", sendCodec: "",
+    audioLabel: "", audioTrackState: "", audioBytesSent: 0, audioBytesPerSec: 0, audioCodec: "", audioLevel: 0,
     remoteMean: 0, remoteDelta: 0, remoteBlackRatio: 0, remoteFrames: 0, error: "", console: "",
     iceGathering: "", iceState: "", connState: "", candidates: 0, offer: ""};
   // Watchdog: whatever happens, resolve with the state we have so a hang is
@@ -24,7 +25,10 @@ func publishMeasureJS() string {
   window.__report = out;
   try {
     out.stage = "getDisplayMedia";
-    const stream = await race(navigator.mediaDevices.getDisplayMedia({video: true, audio: false}));
+    // Audio too: the probe must prove the audio leg is captured, encoded
+    // and sent, not just the video. The fixture plays a quiet oscillator,
+    // so the tab always has an audio track to capture.
+    const stream = await race(navigator.mediaDevices.getDisplayMedia({video: true, audio: true}));
     if (!stream) return fail("getDisplayMedia returned no stream");
     const track = stream.getVideoTracks()[0];
     if (!track) return fail("no video track");
@@ -32,6 +36,10 @@ func publishMeasureJS() string {
     out.trackState = track.readyState;
     const s0 = track.getSettings() || {};
     out.width = s0.width || 0; out.height = s0.height || 0; out.frameRate = s0.frameRate || 0;
+    const atrack = stream.getAudioTracks()[0];
+    if (!atrack) return fail("no audio track in the captured stream");
+    out.audioLabel = atrack.label || "";
+    out.audioTrackState = atrack.readyState;
 
     out.stage = "track-render";
     const el = document.createElement("video");
@@ -61,6 +69,7 @@ func publishMeasureJS() string {
     pc1.oniceconnectionstatechange = () => { out.iceState = pc1.iceConnectionState; };
     pc1.onconnectionstatechange = () => { out.connState = pc1.connectionState; };
     pc1.addTrack(track, stream);
+    pc1.addTrack(atrack, stream);
     const remote = new MediaStream();
     let remoteTrack = null;
     pc2.ontrack = e => { remoteTrack = e.track; remote.addTrack(e.track); };
@@ -95,6 +104,8 @@ func publishMeasureJS() string {
       const res = {};
       for (const pc of [pc1, pc2]) {
         const stats = await pc.getStats();
+        const codecs = {};
+        stats.forEach(r => { if (r.type === "codec" && r.id) codecs[r.id] = r.mimeType || ""; });
         stats.forEach(r => {
           if (r.type === "outbound-rtp" && r.kind === "video") {
             res.encFrames = Math.max(res.encFrames || 0, r.framesEncoded || 0);
@@ -105,11 +116,18 @@ func publishMeasureJS() string {
             if (r.frameWidth) res.encWidth = r.frameWidth;
             if (r.frameHeight) res.encHeight = r.frameHeight;
           }
+          if (r.type === "outbound-rtp" && r.kind === "audio") {
+            res.audioBytesSent = Math.max(res.audioBytesSent || 0, r.bytesSent || 0);
+            if (r.codecId && codecs[r.codecId]) res.audioCodec = codecs[r.codecId];
+          }
           if (r.type === "media-source" && r.kind === "video") {
             res.mediaSrcFrames = Math.max(res.mediaSrcFrames || 0, r.frames || 0);
             res.mediaSrcFps = Math.max(res.mediaSrcFps || 0, r.framesPerSecond || 0);
             res.mediaSrcWidth = Math.max(res.mediaSrcWidth || 0, r.width || 0);
             res.mediaSrcHeight = Math.max(res.mediaSrcHeight || 0, r.height || 0);
+          }
+          if (r.type === "media-source" && r.kind === "audio") {
+            if (typeof r.audioLevel === "number") res.audioLevel = Math.max(res.audioLevel || 0, r.audioLevel);
           }
           if (r.type === "inbound-rtp" && r.kind === "video") {
             res.recvFrames = Math.max(res.recvFrames || 0, r.framesReceived || 0);
@@ -132,6 +150,10 @@ func publishMeasureJS() string {
     out.keyFrames = b.keyFrames || 0;
     out.encoderImpl = b.encoderImpl || "";
     out.qualityLimitation = b.qualityLimitation || "";
+    out.audioBytesSent = Math.round((b.audioBytesSent || 0) - (a.audioBytesSent || 0));
+    out.audioBytesPerSec = Math.round(out.audioBytesSent / dt);
+    out.audioCodec = b.audioCodec || "";
+    out.audioLevel = Math.round((b.audioLevel || 0) * 100) / 100;
     out.mediaSrcFrames = Math.round((b.mediaSrcFrames || 0) - (a.mediaSrcFrames || 0));
     out.mediaSrcFps = Math.round((b.mediaSrcFps || 0) * 10) / 10;
     out.mediaSrcWidth = b.mediaSrcWidth || 0;
