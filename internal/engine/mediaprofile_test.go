@@ -101,11 +101,86 @@ func TestApplyPersistentProfileUsesOwnerKey(t *testing.T) {
 	}
 }
 
-// TestAcquireBrowserKeepsPersistentProfileInPerSessionMode is the
-// regression test for the launch bug that made the persistent profile a
-// dead letter: acquireBrowser applied the owner's profile and then
-// overwrote userData with a fresh temp dir, so in the default per-session
-// configuration the profile never survived a launch.
+// TestApplyPersistentProfileMarksProfileKept pins the fix for the deleted
+// profile: a persistent profile must be KEPT on close, or the sign-in it
+// holds dies with the session and the "persistent profile" is a fresh empty
+// directory at every launch. Only a throwaway temp profile is deleted.
+func TestApplyPersistentProfileMarksProfileKept(t *testing.T) {
+	root := t.TempDir()
+	mgr := NewManager(
+		BrowserConfig{PerSession: true, ProfileDir: root},
+		MediaOptions{},
+		MeetOptions{GuestName: "T"},
+		dummyLogger{},
+	)
+
+	opts := launchOptions{browser: mgr.browserCfg}
+	mgr.applyPersistentProfile(&opts, "5094837833")
+	if opts.userData != filepath.Join(root, "5094837833") {
+		t.Fatalf("launch userData = %q, want the owner profile", opts.userData)
+	}
+	if !opts.keepUserData {
+		t.Fatal("a persistent profile must be marked keepUserData, or launchBrowser deletes it on close")
+	}
+
+	// No owner: the throwaway temp profile must still be deleted on close.
+	opts2 := launchOptions{browser: mgr.browserCfg, userData: "/tmp/profile-x"}
+	mgr.applyPersistentProfile(&opts2, "")
+	if opts2.keepUserData {
+		t.Fatal("a temp profile must not be marked keepUserData")
+	}
+
+	// A shared browser never takes a persistent profile, so it never keeps
+	// one either.
+	mgrShared := NewManager(
+		BrowserConfig{PerSession: false, ProfileDir: root},
+		MediaOptions{},
+		MeetOptions{GuestName: "T"},
+		dummyLogger{},
+	)
+	opts3 := launchOptions{browser: mgrShared.browserCfg}
+	mgrShared.applyPersistentProfile(&opts3, "5094837833")
+	if opts3.userData != "" || opts3.keepUserData {
+		t.Fatalf("shared browser must not take (or keep) a persistent profile, got userData=%q keep=%v", opts3.userData, opts3.keepUserData)
+	}
+}
+
+// TestAcquireBrowserKeepsPersistentProfile pins the flag through the
+// launch: acquireBrowser must hand launchBrowser a persistent profile
+// marked keep, and a temp profile unmarked.
+func TestAcquireBrowserKeepsPersistentProfile(t *testing.T) {
+	root := t.TempDir()
+	var gotKeep bool
+	var gotUserData string
+	mgr := NewManager(
+		BrowserConfig{PerSession: true, ProfileDir: root},
+		MediaOptions{},
+		MeetOptions{GuestName: "T"},
+		dummyLogger{},
+	)
+	mgr.launchFn = func(opts launchOptions) (*rod.Browser, func(), error) {
+		gotKeep, gotUserData = opts.keepUserData, opts.userData
+		return nil, func() {}, nil
+	}
+
+	if _, release, err := mgr.acquireBrowser("5094837833"); err != nil {
+		t.Fatalf("acquireBrowser: %v", err)
+	} else {
+		release()
+	}
+	if gotUserData != filepath.Join(root, "5094837833") || !gotKeep {
+		t.Fatalf("owner launch userData=%q keep=%v, want the owner profile kept", gotUserData, gotKeep)
+	}
+
+	if _, release, err := mgr.acquireBrowser(""); err != nil {
+		t.Fatalf("acquireBrowser (no owner): %v", err)
+	} else {
+		release()
+	}
+	if gotKeep {
+		t.Fatalf("no-owner launch must use a deletable temp profile, got userData=%q keep=%v", gotUserData, gotKeep)
+	}
+}
 func TestAcquireBrowserKeepsPersistentProfileInPerSessionMode(t *testing.T) {
 	root := t.TempDir()
 	var gotUserData string

@@ -107,7 +107,7 @@ func (b *Bot) finishCookieImport(chatID, userID int64, raw []byte) {
 	if sum.HasExpiry {
 		expiry = sum.EarliestExpiry.Format("2006-01-02 15:04 UTC")
 	}
-	b.sendText(chatID, fmt.Sprintf("✅ <b>Google cookies imported</b> (%d cookies, earliest expiry <code>%s</code>).\n\nThey are stored encrypted, and the next session joins Meet signed in. If Google rejects them or they expire, the session will fail honestly and ask you to re-export — never a silent guest join.", sum.Count, esc(expiry)), mainMenuKB())
+	b.sendText(chatID, fmt.Sprintf("✅ <b>Google cookies imported</b> (%d cookies, earliest expiry <code>%s</code>).\n\nThey are stored encrypted and seeded into your own browser profile, so the next session opens signed in as you — and stays signed in across sessions until they expire. If Google rejects them or they expire, the session will fail honestly and ask you to re-export — never a silent guest join.", sum.Count, esc(expiry)), mainMenuKB())
 	b.log.Infof("[PIPELINE:googleauth] user %d: imported %d Google cookies", userID, sum.Count)
 }
 

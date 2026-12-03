@@ -30,8 +30,11 @@ browser:
   # Per-USER Chromium profile root (<profile_dir>/<owner>/). Cookies, local
   # storage and a Google sign-in then survive across sessions, so Google's CDN
   # and Meet see a browser with history instead of a new one. One directory per
-  # user, never shared. Empty = the default <data_dir>/browser-profiles;
-  # "-" disables persistent profiles (throwaway per-session profile).
+  # user, never shared. The directory is kept when a session ends (only
+  # throwaway temp profiles are deleted) and is seeded at every launch from
+  # the Google cookies imported in /account. Empty = the default
+  # <data_dir>/browser-profiles; "-" disables persistent profiles
+  # (throwaway per-session profile).
   profile_dir: ""
 
 media:

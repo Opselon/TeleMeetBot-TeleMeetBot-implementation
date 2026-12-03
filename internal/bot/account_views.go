@@ -113,6 +113,7 @@ func accountHelpText() string {
 • The only way the bot joins Meet signed in is with your real browser session cookies, exported by you from your own logged-in browser.
 • In your browser: sign in to Google, export the cookies for google.com (e.g. with a "Get cookies.txt" / "Export Cookies" extension), then send the cookies.txt file here via <b>🍪 Import Google cookies</b> in /account (or paste its contents).
 • The bot keeps only .google.com / .meet.google.com cookies, checks that the session cookies (SID + HSID/SSID) are present and unexpired, and stores them encrypted (AES-256-GCM, 0600). Cookie values are never shown or logged.
+• The imported cookies are seeded into your own persistent browser profile, so the browser opens signed in as you and stays that way across sessions — the encrypted jar is re-seeded at every launch and stays the source of truth.
 • If Google rejects the stored cookies, or they expire, the session fails with an honest error asking you to re-export — it never silently joins as a guest. Disconnecting your account also deletes the stored cookies.
 `)
 }
@@ -124,9 +125,9 @@ func cookieImportText() string {
 🍪 <b>Import Google cookies — join Meet signed in</b>
 
 <b>1. In your own browser</b> (Chrome / Firefox, on your computer or phone):
-• Sign in to your Google account at google.com.
+• Sign in to your Google account at google.com — and stay on google.com for the export.
 • Install / open a cookies export extension (e.g. "Get cookies.txt LOCALLY" for Chrome, "Export Cookies" for Firefox).
-• Export the cookies for <b>google.com</b> — the file is called <b>cookies.txt</b> (Netscape format).
+• Export the cookies for <b>google.com</b> — the file is called <b>cookies.txt</b> (Netscape format). The session cookies live on .google.com and are sent to every Google service, including Meet — that one export is enough. (Exporting from accounts.google.com works too: it exports the same .google.com cookies.) You do NOT need youtube.com cookies.
 
 <b>2. Send it here:</b>
 • Attach the <b>cookies.txt</b> file to your next message in this chat, <i>or</i> paste its full contents as text.
@@ -135,6 +136,7 @@ func cookieImportText() string {
 <b>What happens next:</b>
 • Only .google.com / .meet.google.com cookies are kept; everything else is dropped.
 • The bot checks the session cookies (SID + HSID/SSID) are present and not expired, then stores them encrypted (AES-256-GCM). Values are never shown or logged.
+• The cookies are seeded into your own persistent browser profile: the browser opens as you and stays signed in across sessions. You only re-export when they expire or Google rejects them.
 • Next session joins Meet signed in. If the cookies expire or Google rejects them, the session fails honestly and asks you to re-export — never a silent guest join.
 • Send /cancel to stop without importing anything.
 `)

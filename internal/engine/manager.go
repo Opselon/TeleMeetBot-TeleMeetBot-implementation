@@ -64,7 +64,11 @@ type BrowserConfig struct {
 	// across sessions, so Google's CDN and Meet see a browser with history
 	// instead of a brand-new one. Empty keeps the historical per-session
 	// throwaway profile. Same trust boundary as user-profiles/<tgid>/: one
-	// directory per user, never shared.
+	// directory per user, never shared. The directory is kept when the
+	// session ends (launchBrowser deletes only throwaway temp profiles)
+	// and is seeded at every launch from the Google cookies imported in
+	// /account — the encrypted jar is the source of truth, the profile is
+	// the cache. See profileseed.go.
 	ProfileDir string
 }
 
@@ -964,6 +968,11 @@ func (m *Manager) applyPersistentProfile(opts *launchOptions, owner string) {
 	}
 	if dir, ok := persistentProfileDir(m.browserCfg.ProfileDir, owner); ok {
 		opts.userData = dir
+		// The profile is the user's own browser: keep it on close so the
+		// seeded sign-in survives. Without this flag launchBrowser's close
+		// deleted the directory at the end of every session, and the
+		// "persistent profile" never survived a launch.
+		opts.keepUserData = true
 	}
 }
 

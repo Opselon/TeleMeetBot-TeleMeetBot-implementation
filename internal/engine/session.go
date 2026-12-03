@@ -188,6 +188,10 @@ type Session struct {
 	expiryWarned bool
 
 	// googleCookies holds authenticated Google account cookies injected for this session.
+	// They are re-seeded from the encrypted jar at every launch (the jar is
+	// the source of truth); the persistent profile is the cache that keeps
+	// them between sessions, so a launch without a re-import still opens
+	// signed in. See profileseed.go.
 	googleCookies []*proto.NetworkCookieParam
 	// owner is the sanitised owner key (Telegram user id) for the persistent
 	// Chromium profile. It rides on the session — never on a manager-wide
@@ -803,7 +807,15 @@ func (s *Session) run() {
 	br := s.browser
 	s.mu.Unlock()
 	if len(s.googleCookies) > 0 && br != nil {
-		s.log.Infof("[PIPELINE:googleauth] session %s: injecting %d Google session cookies into browser context", s.ID, len(s.googleCookies))
+		// The persistent profile is the cache, the encrypted jar is the
+		// source of truth: the profile may already hold the sign-in from
+		// an earlier session (a second launch without a re-import), and
+		// the re-injection below repairs it when it does not.
+		if s.profileAlreadySignedIn(br) {
+			s.log.Infof("[PIPELINE:googleauth] session %s: persistent profile already holds the signed-in Google session; re-seeding %d stored cookies from the jar", s.ID, len(s.googleCookies))
+		} else {
+			s.log.Infof("[PIPELINE:googleauth] session %s: seeding %d Google session cookies into the persistent profile", s.ID, len(s.googleCookies))
+		}
 		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(br); err != nil {
 			// Fail closed: a signed-in join whose cookies cannot even be
 			// injected must not proceed as a guest — the user asked for
@@ -812,7 +824,13 @@ func (s *Session) run() {
 			s.setError(fmt.Errorf("inject Google cookies into browser: %w (re-export your cookies via /account)", err))
 			return
 		}
-		s.log.Infof("[PIPELINE:googleauth] session %s: successfully injected %d Google cookies", s.ID, len(s.googleCookies))
+		// Read the profile's own cookie store back: a set call Chromium
+		// silently dropped must fail here, not at Meet's door as a guest.
+		if err := s.verifySeededCookiesInContext(br); err != nil {
+			s.setError(err)
+			return
+		}
+		s.log.Infof("[PIPELINE:googleauth] session %s: %d Google cookies seeded and verified in the browser profile", s.ID, len(s.googleCookies))
 	}
 
 	// Skippable ads: the monitor watches the media tab from the moment it
@@ -1926,6 +1944,12 @@ func (s *Session) openMeet() error {
 			// a signed-in join that cannot carry its cookies must fail
 			// honestly instead of joining as a guest.
 			return fmt.Errorf("inject Google cookies into meet tab: %w (re-export your cookies via /account)", err)
+		}
+		// The Meet tab shares the profile's cookie store: read it back so
+		// a signed-in join is proven before the page navigates, not
+		// assumed from a successful set call.
+		if err := s.verifySeededCookiesInContext(p); err != nil {
+			return fmt.Errorf("verify Google cookies in meet tab: %w", err)
 		}
 	}
 	if err := p.Timeout(60 * time.Second).Navigate(s.MeetURL); err != nil {
