@@ -803,35 +803,14 @@ func (s *Session) run() {
 	}
 
 	s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: Chromium ready", s.ID)
-	s.mu.Lock()
-	br := s.browser
-	s.mu.Unlock()
-	if len(s.googleCookies) > 0 && br != nil {
-		// The persistent profile is the cache, the encrypted jar is the
-		// source of truth: the profile may already hold the sign-in from
-		// an earlier session (a second launch without a re-import), and
-		// the re-injection below repairs it when it does not.
-		if s.profileAlreadySignedIn(br) {
-			s.log.Infof("[PIPELINE:googleauth] session %s: persistent profile already holds the signed-in Google session; re-seeding %d stored cookies from the jar", s.ID, len(s.googleCookies))
-		} else {
-			s.log.Infof("[PIPELINE:googleauth] session %s: seeding %d Google session cookies into the persistent profile", s.ID, len(s.googleCookies))
-		}
-		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(br); err != nil {
-			// Fail closed: a signed-in join whose cookies cannot even be
-			// injected must not proceed as a guest — the user asked for
-			// signed-in and would otherwise be let in (or refused) under
-			// the wrong identity with no word about it.
-			s.setError(fmt.Errorf("inject Google cookies into browser: %w (re-export your cookies via /account)", err))
-			return
-		}
-		// Read the profile's own cookie store back: a set call Chromium
-		// silently dropped must fail here, not at Meet's door as a guest.
-		if err := s.verifySeededCookiesInContext(br); err != nil {
-			s.setError(err)
-			return
-		}
-		s.log.Infof("[PIPELINE:googleauth] session %s: %d Google cookies seeded and verified in the browser profile", s.ID, len(s.googleCookies))
-	}
+	// No browser-level cookie seeding here, by design: the Network
+	// domain is not implemented on the browser target, so a
+	// Network.setCookies call on *rod.Browser always fails with -32601
+	// ("'Network.setCookies' wasn't found") even though the stored
+	// cookies are fine. The jar is seeded in openMeet() instead, on the
+	// Meet tab's page target — and the tab shares the profile's cookie
+	// store, so the sign-in still persists in the profile for the next
+	// launch. See injectGoogleCookies in profileseed.go.
 
 	// Skippable ads: the monitor watches the media tab from the moment it
 	// exists, so a pre-roll is dismissed before it ever reaches the share.
@@ -1939,18 +1918,22 @@ func (s *Session) openMeet() error {
 		s.log.Warnf("[PIPELINE:publish] session %s: install publisher hook: %v", s.ID, err)
 	}
 	if len(s.googleCookies) > 0 {
-		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(p); err != nil {
-			// Fail closed, same as the browser-context injection above:
-			// a signed-in join that cannot carry its cookies must fail
-			// honestly instead of joining as a guest.
-			return fmt.Errorf("inject Google cookies into meet tab: %w (re-export your cookies via /account)", err)
+		// The persistent profile is the cache, the encrypted jar is the
+		// source of truth: the profile may already hold the sign-in from
+		// an earlier session (a second launch without a re-import), and
+		// the re-injection below repairs it when it does not. The read
+		// runs on the page target: the Network domain is not
+		// implemented on the browser target, so the same read on
+		// *rod.Browser always fails and the check never worked there.
+		if s.profileAlreadySignedIn(p) {
+			s.log.Infof("[PIPELINE:googleauth] session %s: persistent profile already holds the signed-in Google session; re-seeding %d stored cookies from the jar", s.ID, len(s.googleCookies))
+		} else {
+			s.log.Infof("[PIPELINE:googleauth] session %s: seeding %d Google session cookies into the meet tab", s.ID, len(s.googleCookies))
 		}
-		// The Meet tab shares the profile's cookie store: read it back so
-		// a signed-in join is proven before the page navigates, not
-		// assumed from a successful set call.
-		if err := s.verifySeededCookiesInContext(p); err != nil {
-			return fmt.Errorf("verify Google cookies in meet tab: %w", err)
+		if err := s.injectGoogleCookies(p); err != nil {
+			return err
 		}
+		s.log.Infof("[PIPELINE:googleauth] session %s: %d Google cookies seeded and verified in the meet tab", s.ID, len(s.googleCookies))
 	}
 	if err := p.Timeout(60 * time.Second).Navigate(s.MeetURL); err != nil {
 		return fmt.Errorf("load meet link: %w", err)

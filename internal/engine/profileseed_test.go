@@ -125,3 +125,171 @@ func TestVerifySeededCookiesInContext(t *testing.T) {
 		t.Fatal("a nil browser context must fail verification")
 	}
 }
+
+// fakePageClient is a proto.Client that also implements proto.Sessionable,
+// exactly like a real *rod.Page: rod attaches its session ID to every CDP
+// call, so Network.* methods reach the page target. A *rod.Browser is NOT
+// Sessionable, so the same call goes to the browser target, where the
+// Network domain is not implemented (-32601). All cookie values here are
+// clearly fake test values — nothing is a real credential.
+type fakePageClient struct {
+	sessionID      string
+	setCookies     []*proto.NetworkCookieParam // params of the last setCookies call
+	setCalls       int
+	seenSessionIDs []string
+	getCookies     []*proto.NetworkCookie // what getAllCookies reads back
+	failSet        error
+	failGet        error
+}
+
+func (f *fakePageClient) GetSessionID() proto.TargetSessionID {
+	return proto.TargetSessionID(f.sessionID)
+}
+
+func (f *fakePageClient) Call(_ context.Context, sessionID, methodName string, params interface{}) ([]byte, error) {
+	f.seenSessionIDs = append(f.seenSessionIDs, sessionID)
+	switch methodName {
+	case "Network.setCookies":
+		f.setCalls++
+		if f.failSet != nil {
+			return nil, f.failSet
+		}
+		if m, ok := params.(proto.NetworkSetCookies); ok {
+			f.setCookies = m.Cookies
+		}
+		return nil, nil
+	case "Network.getAllCookies":
+		if f.failGet != nil {
+			return nil, f.failGet
+		}
+		raw, err := json.Marshal(proto.NetworkGetAllCookiesResult{Cookies: f.getCookies})
+		if err != nil {
+			return nil, err
+		}
+		return raw, nil
+	default:
+		return nil, errors.New("unexpected CDP method " + methodName)
+	}
+}
+
+// fourteenCookieJar mirrors the stored jar's shape: 14 Google session
+// cookies on .google.com, all live. Names only matter for the seed count
+// and the read-back (SID plus a corroborator); values are fake.
+func fourteenCookieJar(live proto.TimeSinceEpoch) []*proto.NetworkCookieParam {
+	names := []string{"SID", "HSID", "SSID", "SAPISID", "APISID", "__Secure-1PSID", "__Secure-3PSID", "NID", "AEC", "SOCS", "__Secure-1PSIDTS", "__Secure-3PSIDTS", "OTZ", "OGPC"}
+	jar := make([]*proto.NetworkCookieParam, 0, len(names))
+	for _, name := range names {
+		jar = append(jar, &proto.NetworkCookieParam{Name: name, Value: "TEST-" + name, Domain: ".google.com", Path: "/", Secure: true, Expires: live})
+	}
+	return jar
+}
+
+func signedInReadBack(live proto.TimeSinceEpoch) []*proto.NetworkCookie {
+	return []*proto.NetworkCookie{
+		{Name: "SID", Value: "TEST-SID", Domain: ".google.com", Expires: live},
+		{Name: "HSID", Value: "TEST-HSID", Domain: ".google.com", Expires: live},
+	}
+}
+
+// TestInjectGoogleCookiesRequiresPageTarget is the regression test for the
+// -32601 bug: the seed call must be issued on a Page (Sessionable, carries
+// a session ID so Chromium routes it to the page target), never on a
+// Browser (not Sessionable, so the call goes to the browser target, where
+// the Network domain is not implemented and every seed fails).
+func TestInjectGoogleCookiesRequiresPageTarget(t *testing.T) {
+	now := time.Now()
+	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
+	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieJar(live)}
+
+	// A browser-level client is NOT Sessionable — like *rod.Browser. The
+	// guard must refuse it before any CDP call, and the error must blame
+	// the target, never the stored cookies.
+	browserLike := &fakeProtoClient{res: fakeCookieResult(t, signedInReadBack(live))}
+	if err := s.injectGoogleCookies(browserLike); err == nil {
+		t.Fatal("injecting on a browser-level (non-Sessionable) client must fail")
+	} else {
+		if !strings.Contains(err.Error(), "browser target") || !strings.Contains(err.Error(), "page target") {
+			t.Fatalf("guard error must name the wrong target, got %v", err)
+		}
+		if strings.Contains(err.Error(), "re-export") {
+			t.Fatalf("guard error must not ask for a re-export, got %v", err)
+		}
+	}
+
+	// A page-level client IS Sessionable: every CDP call carries its
+	// session ID, so Chromium routes the seed to the page target.
+	page := &fakePageClient{sessionID: "page-session-1", getCookies: signedInReadBack(live)}
+	if err := s.injectGoogleCookies(page); err != nil {
+		t.Fatalf("injecting on a page target must succeed: %v", err)
+	}
+	if page.setCalls != 1 {
+		t.Fatalf("setCookies calls = %d, want 1", page.setCalls)
+	}
+	for _, id := range page.seenSessionIDs {
+		if id != "page-session-1" {
+			t.Fatalf("CDP call carried sessionID %q, want the page session", id)
+		}
+	}
+}
+
+// TestInjectGoogleCookiesCDPFailureIsHonest pins the error text for a
+// failed injection: the CDP detail must survive (%w), the message must
+// say the stored cookies are unchanged, and it must NEVER tell the user
+// to re-export — a failed injection is not a cookie problem.
+func TestInjectGoogleCookiesCDPFailureIsHonest(t *testing.T) {
+	now := time.Now()
+	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
+	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: fourteenCookieJar(live)}
+	page := &fakePageClient{
+		sessionID:  "page-session-1",
+		getCookies: signedInReadBack(live),
+		failSet:    errors.New("code -32601: 'Network.setCookies' wasn't found"),
+	}
+	err := s.injectGoogleCookies(page)
+	if err == nil {
+		t.Fatal("a failed CDP injection must fail the session, not proceed as a guest")
+	}
+	if !strings.Contains(err.Error(), "wasn't found") {
+		t.Fatalf("injection error must preserve the CDP detail, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "unchanged") {
+		t.Fatalf("injection error must say the stored cookies are unchanged, got %v", err)
+	}
+	if strings.Contains(err.Error(), "re-export") {
+		t.Fatalf("injection error must not ask for a re-export, got %v", err)
+	}
+}
+
+// TestInjectGoogleCookiesFourteenCookieSeed is the 14-cookie seed path end
+// to end: all 14 stored cookies are set on the page target in one call,
+// the read-back proves the session (SID plus corroborator), and the call
+// carries the page session ID.
+func TestInjectGoogleCookiesFourteenCookieSeed(t *testing.T) {
+	now := time.Now()
+	live := proto.TimeSinceEpoch(float64(now.Add(time.Hour).Unix()))
+	jar := fourteenCookieJar(live)
+	if len(jar) != 14 {
+		t.Fatalf("test jar has %d cookies, want 14", len(jar))
+	}
+	s := &Session{ID: "s-test", log: dummyLogger{}, googleCookies: jar}
+	page := &fakePageClient{sessionID: "page-session-1", getCookies: signedInReadBack(live)}
+	if err := s.injectGoogleCookies(page); err != nil {
+		t.Fatalf("14-cookie seed must succeed: %v", err)
+	}
+	if page.setCalls != 1 {
+		t.Fatalf("setCookies calls = %d, want 1", page.setCalls)
+	}
+	if len(page.setCookies) != 14 {
+		t.Fatalf("seeded %d cookies, want 14", len(page.setCookies))
+	}
+	for i, c := range page.setCookies {
+		if c.Name != jar[i].Name || c.Domain != ".google.com" {
+			t.Fatalf("seeded cookie %d = %s on %s, want %s on .google.com", i, c.Name, c.Domain, jar[i].Name)
+		}
+	}
+	for _, id := range page.seenSessionIDs {
+		if id != "page-session-1" {
+			t.Fatalf("CDP call carried sessionID %q, want the page session", id)
+		}
+	}
+}
