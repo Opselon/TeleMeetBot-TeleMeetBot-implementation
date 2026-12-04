@@ -206,6 +206,8 @@ func (b *Bot) handleMessage(m *tgbotapi.Message) {
 			b.showUserSettings(chatID, 0, userID)
 		case "account", "google", "profile":
 			b.showAccount(chatID, userID, 0)
+		case "live":
+			b.liveCommand(chatID, userID)
 		case "help":
 			b.sendText(chatID, helpText(), helpKB())
 		case "about":

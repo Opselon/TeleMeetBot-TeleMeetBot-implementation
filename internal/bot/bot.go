@@ -118,6 +118,10 @@ type Bot struct {
 	set Settings
 	// gauth manages per-user Google Account profile cookies.
 	gauth *googleauth.Manager
+	// liveLink generates a live-view link for a user
+	// (web.LiveService.CreateLink). Nil means the feature is unavailable
+	// on this installation.
+	liveLink func(userID int64) (string, time.Time, error)
 	// track is the per-user state tracker feeding the web dashboard. Nil is
 	// valid (tests); every update site is guarded.
 	track *userstate.Tracker
@@ -146,6 +150,13 @@ func WithSettings(st Settings) Option {
 // WithGoogleAuth attaches the per-user Google Account profile manager.
 func WithGoogleAuth(gauth *googleauth.Manager) Option {
 	return func(b *Bot) { b.gauth = gauth }
+}
+
+// WithLiveLink attaches the live-view link generator
+// (web.LiveService.CreateLink). Without it /live reports the feature as
+// unavailable.
+func WithLiveLink(create func(userID int64) (string, time.Time, error)) Option {
+	return func(b *Bot) { b.liveLink = create }
 }
 
 // WithUserTracker attaches the per-user state tracker for the web dashboard.

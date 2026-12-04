@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -408,6 +409,23 @@ func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 	if os.Getenv("GOMEMLIMIT") == "" {
 		go memoryWatchdog(ctx, log, 256<<20)
 	}
+	// Live view (/live): watch the session's real Meet tab and press its
+	// buttons from a link. A failure here never takes the bot down:
+	// without a public https base URL the command simply reports
+	// unavailable.
+	var liveSvc *web.LiveService
+	if base := liveBaseURL(cfg); base != "" {
+		if svc, serr := web.NewLiveService(web.NewEngineLiveBackend(eng), base, log); serr != nil {
+			log.Warnf("[PIPELINE:liveview] live view unavailable: %v", serr)
+		} else {
+			liveSvc = svc
+			botOpts = append(botOpts, bot.WithLiveLink(liveSvc.CreateLink))
+			log.Infof("[PIPELINE:liveview] live view enabled at %s/live", base)
+		}
+	} else {
+		log.Warnf("[PIPELINE:liveview] live view unavailable: no public https base URL (set dash.public_base_url or google.redirect_url)")
+	}
+
 	// Hard fence at the engine level: the dashboard also checks, but a session
 	// must never be able to start past limits.max_sessions.
 	eng.SetMaxSessions(cfg.Limits.MaxSessions)
@@ -454,6 +472,9 @@ func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 	var webOpts []web.Option
 	if gauth != nil {
 		webOpts = append(webOpts, web.WithGoogleAuth(gauth, b.NotifyGoogleConnected))
+	}
+	if liveSvc != nil {
+		webOpts = append(webOpts, web.WithLiveView(liveSvc))
 	}
 	healthSrv := web.New(cfg.Server.HealthAddr, b.Snapshot, log, webOpts...)
 	errCh := make(chan error, 2)
@@ -599,6 +620,20 @@ func errorText(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// liveBaseURL resolves the public https origin for the live-view link:
+// the dashboard's public base when set, else the origin of the Google
+// OAuth redirect URL (the same host Caddy serves as
+// googlemeet.legoten.com). "" means the link stays disabled.
+func liveBaseURL(cfg *config.Config) string {
+	if base := strings.TrimSpace(cfg.Dash.PublicBaseURL); base != "" {
+		return strings.TrimSuffix(base, "/")
+	}
+	if u, err := url.Parse(strings.TrimSpace(cfg.Google.RedirectURL)); err == nil && u.Scheme == "https" && u.Host != "" {
+		return "https://" + u.Host
+	}
+	return ""
 }
 
 var _ = health.FormatUptime

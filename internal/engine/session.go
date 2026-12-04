@@ -191,6 +191,11 @@ type Session struct {
 	googleCookies []*proto.NetworkCookieParam
 	// guestNameOverride optionally replaces the default Meet guest name.
 	guestNameOverride string
+	// owner is the sanitized owner tag the session was started for (a
+	// Telegram user id). Set once by Manager.Start before run() fires;
+	// the live view uses it to find a user's own session. Empty when the
+	// session was started without an owner.
+	owner string
 
 	browser   *rod.Browser
 	mediaPage *rod.Page
