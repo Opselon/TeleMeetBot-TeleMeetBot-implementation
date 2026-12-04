@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -527,6 +528,104 @@ func (s *Session) fillGuestNameDetailed() (filled bool, nameFieldPresent bool) {
 	default:
 		s.log.Debugf("[PIPELINE:meet] session %s: fillGuestName status=%s name=%q", s.ID, status, nameToUse)
 		return false, false
+	}
+}
+
+// nameFillPollerJS returns the in-page poller that fills the prejoin
+// guest-name textbox the instant it appears in the DOM — no Go-side poll
+// in between. The Go join loop observes the page on a ~600ms cadence, so a
+// name field that renders between two observations used to sit empty for
+// up to a full poll cycle before the Go fill ran; the poller fills it in
+// the page itself, within milliseconds (MutationObserver) or 100ms at the
+// latest (interval backstop), and the Go side then only reads the filled
+// value back (fillGuestNameDetailed returns "already_set") and clicks
+// Join. The fill logic is the same as fillGuestNameDetailed's — native
+// input value setter + 'input'/'change' events, so Meet's React app
+// registers the name — and the field matcher is the same "name" marker
+// (placeholder, aria-label, or associated <label>), never "any empty
+// input".
+//
+// Safety: the poller targets the NAME textbox only.
+//   - It fills ONLY an empty field: a field that already holds text (the
+//     operator typed a name in the live view, or Meet pre-filled one) is
+//     left alone — the Go-side fill still owns that case.
+//   - It never touches password, email, hidden, or other typed inputs:
+//     those types are excluded explicitly, and the "name" marker does not
+//     match a sign-in field ("Email or phone", "Password").
+//   - It runs top-frame only (Meet's iframes are skipped) and no-ops on
+//     any page without a visible name-marked input — the sign-in dialog,
+//     the botcheck interstitial, and the in-call page are all inert to it.
+//   - It is installed via EvalOnNewDocument, so it survives a same-tab
+//     re-entry navigation; a double install is a no-op (__tmbNamePoller).
+func nameFillPollerJS(name string) string {
+	nameJSON, _ := json.Marshal(name)
+	return fmt.Sprintf(`(() => {
+  try {
+    if (window !== window.top) return;
+    if (window.__tmbNamePoller) return;
+    window.__tmbNamePoller = true;
+    const NAME = %s;
+    const labelText = (el) => {
+      let t = "";
+      try {
+        const labs = el.labels ? Array.from(el.labels) : [];
+        for (const lb of labs) t += " " + ((lb.innerText || lb.textContent) || "");
+        const id = el.getAttribute('id');
+        if (id) {
+          const lb = document.querySelector('label[for="' + CSS.escape(id) + '"]');
+          if (lb) t += " " + ((lb.innerText || lb.textContent) || "");
+        }
+      } catch (e) {}
+      return t.toLowerCase();
+    };
+    const isNameField = (el) => {
+      if (!el || el.tagName !== 'INPUT') return false;
+      const ty = (el.getAttribute('type') || '').toLowerCase();
+      if (ty === 'password' || ty === 'hidden' || ty === 'email' || ty === 'tel' || ty === 'search' || ty === 'checkbox' || ty === 'radio' || ty === 'submit' || ty === 'button' || ty === 'file') return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 5 || r.height < 5) return false;
+      const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+      return ph.includes('name') || labelText(el).includes('name');
+    };
+    const fill = () => {
+      try {
+        if (!NAME) return;
+        for (const el of document.querySelectorAll('input')) {
+          if (!isNameField(el)) continue;
+          if (el.value === NAME) return;
+          if (el.value !== '') continue;
+          el.focus();
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+          if (setter) setter.call(el, NAME); else el.value = NAME;
+          el.dispatchEvent(new Event('input', {bubbles: true}));
+          el.dispatchEvent(new Event('change', {bubbles: true}));
+          el.blur();
+          return;
+        }
+      } catch (e) {}
+    };
+    const obs = new MutationObserver(() => fill());
+    if (document.documentElement) obs.observe(document.documentElement, {childList: true, subtree: true});
+    setInterval(fill, 100);
+    fill();
+  } catch (e) {}
+})();`, nameJSON)
+}
+
+// installNameFillPoller registers the in-page name-fill poller on the Meet
+// tab. It is non-fatal by design: a failed registration only loses the
+// in-page speed — the Go-side fillGuestNameDetailed still fills the name
+// on the next prejoin observation, exactly as before.
+func (s *Session) installNameFillPoller(p *rod.Page) {
+	name := s.mgr.meetCfg.GuestName
+	if s.guestNameOverride != "" {
+		name = s.guestNameOverride
+	}
+	if name == "" {
+		return
+	}
+	if _, err := p.EvalOnNewDocument(nameFillPollerJS(name)); err != nil {
+		s.log.Warnf("[PIPELINE:meet] session %s: install name-fill poller: %v", s.ID, err)
 	}
 }
 

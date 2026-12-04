@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -642,8 +643,9 @@ func TestAwaitMeetStageScriptShape(t *testing.T) {
 	if !strings.Contains(js, "resolve(r)") || !strings.Contains(js, "setInterval") {
 		t.Fatal("awaitMeetStageJS lost its in-page observation loop")
 	}
-	// The baked-in timings must be present as integers (ms).
-	if !strings.Contains(js, "1200") || !strings.Contains(js, "250") {
+	// The baked-in timings must be present as integers (ms), derived from
+	// the live constants so a pacing retune updates the script, not the test.
+	if !strings.Contains(js, fmt.Sprintf("%d", joinPollWait.Milliseconds())) || !strings.Contains(js, fmt.Sprintf("%d", joinPollTick.Milliseconds())) {
 		t.Fatal("awaitMeetStageJS must bake the max wait and tick timings in")
 	}
 }

@@ -166,8 +166,15 @@ func (m *Manager) prepareSubtitle(videoID string, videoExpiresAt time.Time) (*Su
 		FetchedAt:   videoExpiresAt.Add(-m.opts.TTL),
 		ExpiresAt:   videoExpiresAt,
 	}
-	_ = entry
-	_ = entry
+	// Track the sidecar in the manifest (the entry was built above but the
+	// Add was never written — the file was untracked, so the janitor's
+	// orphan sweep could delete it mid-playback and a video switch never
+	// removed it with its video). With the entry recorded, the subtitle
+	// shares the video's lifecycle: Remove/RemoveSessionFiles delete it
+	// with the video, and the orphan sweep leaves it alone while tracked.
+	if err := m.entries.Add(entry); err != nil {
+		m.log.Warnf("[PIPELINE:download] subtitle %s: cannot record manifest entry: %v", subID, err)
+	}
 	url := m.fileServer.serve(Entry{Path: final})
 	return &Subtitle{
 		Lang:   lang,

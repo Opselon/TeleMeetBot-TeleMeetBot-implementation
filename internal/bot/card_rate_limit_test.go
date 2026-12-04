@@ -15,11 +15,12 @@ import (
 func TestRefreshCardRateLimitsEdits(t *testing.T) {
 	api := &fakeAPI{}
 	b := &Bot{
-		api:   api,
-		log:   noopLogger{},
-		cards: map[string]*cardRef{},
-		flows: map[int64]*flow{},
-		menus: map[int64]int{},
+		api:          api,
+		log:          noopLogger{},
+		cards:        map[string]*cardRef{},
+		flows:        map[int64]*flow{},
+		menus:        map[int64]int{},
+		editInterval: 50 * time.Millisecond,
 	}
 	ref := &cardRef{chat: 1, msg: 10, text: "initial"}
 	b.cards["s-1"] = ref
@@ -39,7 +40,7 @@ func TestRefreshCardRateLimitsEdits(t *testing.T) {
 	}
 
 	// After the floor elapses the newest text is delivered (nothing was dropped).
-	time.Sleep(minCardEditInterval + 50*time.Millisecond)
+	time.Sleep(b.editIntervalOrDefault() + 100*time.Millisecond)
 	b.refreshCard(ref, engine.SessionID("s-1"), "text v3", nil)
 	if got := len(api.edits); got != 2 {
 		t.Fatalf("deferred edit never arrived: %d edits, want 2", got)
@@ -61,11 +62,12 @@ func TestRefreshCardRateLimitsEdits(t *testing.T) {
 func TestRefreshCardRetriesAfterFailedEdit(t *testing.T) {
 	api := &fakeAPI{failEdits: 1}
 	b := &Bot{
-		api:   api,
-		log:   noopLogger{},
-		cards: map[string]*cardRef{},
-		flows: map[int64]*flow{},
-		menus: map[int64]int{},
+		api:          api,
+		log:          noopLogger{},
+		cards:        map[string]*cardRef{},
+		flows:        map[int64]*flow{},
+		menus:        map[int64]int{},
+		editInterval: 50 * time.Millisecond,
 	}
 	ref := &cardRef{chat: 1, msg: 11, text: "initial"}
 	b.cards["s-2"] = ref
@@ -76,7 +78,7 @@ func TestRefreshCardRetriesAfterFailedEdit(t *testing.T) {
 	}
 
 	// Next attempt (after the rate-limit floor) must retry the same text.
-	time.Sleep(minCardEditInterval + 50*time.Millisecond)
+	time.Sleep(b.editIntervalOrDefault() + 100*time.Millisecond)
 	b.refreshCard(ref, engine.SessionID("s-2"), "after failure", nil)
 	if ref.text != "after failure" {
 		t.Fatalf("retry did not land, text = %q", ref.text)

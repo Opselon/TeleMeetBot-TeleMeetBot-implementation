@@ -211,7 +211,8 @@ func TestNoticeMessagesNeverLeakInfra(t *testing.T) {
 
 // TestSwitchFailureMessageIsClassified proves the switch-failure reply shows
 // the classified user message instead of the raw extractor diagnostic, while
-// the raw error is kept for the operator log.
+// the raw error is kept for the operator log. Since the switch progress UI,
+// the failure state is the Persian final edit of the progress message.
 func TestSwitchFailureMessageIsClassified(t *testing.T) {
 	h := newHarness(t, []int64{42}, 2)
 	h.eng.failSwitchFor("s-test1")
@@ -223,7 +224,7 @@ func TestSwitchFailureMessageIsClassified(t *testing.T) {
 	h.callback(42, "act:s-test1:switchurl")
 	h.message(42, "https://example.com/clip.mp4")
 	all := h.api.allSentText()
-	if !strings.Contains(all, "Switch failed") {
+	if !strings.Contains(all, "تعویض ناموفق بود") {
 		t.Fatalf("the switch failure must be reported, got:\n%s", all)
 	}
 	for _, leak := range []string{"exit status", "yt-dlp", "TLS"} {
@@ -231,7 +232,7 @@ func TestSwitchFailureMessageIsClassified(t *testing.T) {
 			t.Errorf("the switch failure leaked raw text %q:\n%s", leak, all)
 		}
 	}
-	if !strings.Contains(all, "kept streaming the previous track") {
+	if !strings.Contains(all, "پخش قبلی ادامه دارد") {
 		t.Errorf("the message must say the previous track survived:\n%s", all)
 	}
 	_ = sent

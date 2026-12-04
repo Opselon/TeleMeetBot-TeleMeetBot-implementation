@@ -39,17 +39,35 @@ const (
 // the classifier runs inside the page on a joinPollTick timer and the result
 // arrives the moment a decisive stage appears, so a slow SPA transition is
 // noticed within one tick without a CDP round trip per poll.
+//
+// Fast-join tuning (2026-12-04, user order): the join must be FAST — the
+// name textbox is filled in-page by the name-fill poller the instant it
+// appears, and the Go loop must notice the prejoin screen and click Join
+// right behind it instead of idling a second between observations. The
+// values below are the fastest the loop can go without turning into a
+// poll storm: every observation is a CDP round trip and every reload a
+// full page navigation, so the paces bottom out at ~500ms-1s rather than
+// hammering at a flat 100ms.
 const (
 	// joinPollWait bounds one in-page stage observation.
-	joinPollWait = 1200 * time.Millisecond
+	joinPollWait = 600 * time.Millisecond
 	// joinPollTick is the in-page classifier cadence inside one observation.
 	joinPollTick = 250 * time.Millisecond
+	// joinPollPace is the short delay between join-loop observations when
+	// the page is mid-transition or a fill/click needs a re-check: short
+	// enough that a prejoin screen the poller just filled is clicked
+	// within a beat, long enough not to spin the loop on a static page.
+	joinPollPace = 600 * time.Millisecond
 	// joinClickPace is the short delay after a prejoin click before the next
 	// observation: an open meeting answers "Join now" almost immediately.
-	joinClickPace = 700 * time.Millisecond
+	joinClickPace = 500 * time.Millisecond
+	// reenterSettle is the pause after a page reload before the loop
+	// re-observes it: the reload itself already waits for load plus a
+	// 400ms render beat, so a further long settle is idle time.
+	reenterSettle = 1 * time.Second
 	// openReclickWait is how long an unconfirmed open-meeting "Join now" click
 	// may sit on the prejoin screen before the click is retried.
-	openReclickWait = 4 * time.Second
+	openReclickWait = 3 * time.Second
 	// knockReclickWait spaces out retried "Ask to join" knocks: the knock
 	// registers server-side and Meet throttles repeated knocks.
 	knockReclickWait = 12 * time.Second
@@ -102,6 +120,36 @@ func clickRetryWait(label string) time.Duration {
 		return knockReclickWait
 	}
 	return openReclickWait
+}
+
+// reloadInterval is the wait before re-requesting entry after a blocked
+// (or bounced) page, escalating with the attempt count so a gate that
+// cannot lift yet is not hammered at a flat rate. The jitter keeps
+// repeated reloads from landing on a metronome.
+//
+// Fast-join tuning (2026-12-04, user order): the first re-request comes
+// after ~2s and the cadence caps at 10s — roughly 2x faster than the old
+// 2.5/4/6/10/15s ladder. Deliberately modest: the in-page name-fill
+// poller carries the speed now, and every reload is a full page
+// navigation — hammering Meet's join endpoint at a flat sub-second rate
+// is itself a bot signal that raises botcheck/rate-limit risk, so the
+// ladder keeps escalating instead of flattening.
+func reloadInterval(attempts int) time.Duration {
+	var base time.Duration
+	switch {
+	case attempts == 0:
+		base = 2 * time.Second
+	case attempts == 1:
+		base = 3 * time.Second
+	case attempts == 2:
+		base = 5 * time.Second
+	case attempts < 5:
+		base = 8 * time.Second
+	default:
+		base = 10 * time.Second
+	}
+	jitter := time.Duration(rand.Intn(500)) * time.Millisecond
+	return base + jitter
 }
 
 // Session is one Google Meet participant that shares one media tab.
@@ -191,6 +239,11 @@ type Session struct {
 	googleCookies []*proto.NetworkCookieParam
 	// guestNameOverride optionally replaces the default Meet guest name.
 	guestNameOverride string
+	// owner is the sanitized owner tag the session was started for (a
+	// Telegram user id). Set once by Manager.Start before run() fires;
+	// the live view uses it to find a user's own session. Empty when the
+	// session was started without an owner.
+	owner string
 
 	browser   *rod.Browser
 	mediaPage *rod.Page
@@ -1691,6 +1744,16 @@ func (s *Session) watch() {
 			}
 		}
 
+		// Meet's "you are the only one here" prompt: answer "Stay in call"
+		// every time it appears, for the whole session. It runs on the
+		// watch tick (~2s), well inside Meet's ~2-minute auto-leave window.
+		// The bot never leaves on its own — only the user's Telegram stop
+		// ends a session. Gated on streaming/paused: the prompt only exists
+		// inside a live meeting, and the probe is a no-op otherwise.
+		if st := s.snapshotState(); st == StateStreaming || st == StatePaused {
+			s.checkAloneDialog()
+		}
+
 		// A closed browser means there is nothing left to monitor. rod's Eval
 		// requires function-form JS; a raw expression makes rod call
 		// (1).apply and "disconnects" a perfectly healthy session. One transient
@@ -1891,6 +1954,11 @@ func (s *Session) openMeet() error {
 	if _, err := p.EvalOnNewDocument(meetPeerHookJS()); err != nil {
 		s.log.Warnf("[PIPELINE:publish] session %s: install publisher hook: %v", s.ID, err)
 	}
+	// In-page name-fill poller: fills the prejoin guest-name textbox the
+	// instant it appears, so the Go loop only has to read the filled value
+	// back and click Join. Installed before the first navigation, so it is
+	// live for the first document too.
+	s.installNameFillPoller(p)
 	if len(s.googleCookies) > 0 {
 		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(p); err != nil {
 			s.log.Warnf("[PIPELINE:googleauth] session %s: inject cookies into meet tab: %v", s.ID, err)
@@ -1994,7 +2062,7 @@ func (s *Session) joinMeeting() error {
 	// Lobby knock bookkeeping. A knock can be dropped server-side — the
 	// lobby then never admits, and the old loop waited it out until the
 	// host deadline. The lobby is re-requested on the same backoff cadence
-	// as blocked (computeReloadInterval, starting at the 6s step so a
+	// as blocked (reloadInterval, starting at the 5s step so a
 	// knock that admits in a few seconds is never cut off by an early
 	// reload): reopenMeet returns to the prejoin screen, the loop knocks
 	// again, and the "bot knocked" card text is kept throughout.
@@ -2030,24 +2098,7 @@ func (s *Session) joinMeeting() error {
 	var noJoinSince time.Time
 	prejoinReloads := 0
 
-	computeReloadInterval := func(attempts int) time.Duration {
-		var base time.Duration
-		switch {
-		case attempts == 0:
-			base = 2500 * time.Millisecond
-		case attempts == 1:
-			base = 4000 * time.Millisecond
-		case attempts == 2:
-			base = 6000 * time.Millisecond
-		case attempts < 5:
-			base = 10 * time.Second
-		default:
-			base = 15 * time.Second
-		}
-		jitter := time.Duration(rand.Intn(1000)) * time.Millisecond
-		return base + jitter
-	}
-	currentReloadWait := computeReloadInterval(0)
+	currentReloadWait := reloadInterval(0)
 
 	// reenter reloads the meeting page and immediately re-reads it, so every
 	// re-entry attempt leaves a FRESH observation in the log. The old loop
@@ -2075,7 +2126,7 @@ func (s *Session) joinMeeting() error {
 		// page cannot change until Meet is re-requested, so polling it every
 		// sub-second is pure CDP churn (it used to re-render the dashboard card
 		// and rewrite the state file ~1.2x/second for minutes on end).
-		pace := 900 * time.Millisecond
+		pace := joinPollPace
 		stage, info := s.meetStageWait(joinPollWait)
 		if stage != lastStage {
 			lastStage = stage
@@ -2119,7 +2170,7 @@ func (s *Session) joinMeeting() error {
 					s.log.Infof("[PIPELINE:meet] session %s: meeting stage unverified (%s), confirming (%d/%d)",
 						s.ID, why, confirmChecks, maxMeetingConfirmChecks)
 					s.setState(StateJoining, "[4/6] Confirming meeting entry…")
-					pace = 900 * time.Millisecond
+					pace = joinPollPace
 				default:
 					// The page keeps claiming the meeting without
 					// corroboration: accept it and let the watch loop own the
@@ -2149,12 +2200,12 @@ func (s *Session) joinMeeting() error {
 			// waiting it out until the host deadline strands the bot.
 			// Re-request entry on the blocked cadence — reopenMeet returns
 			// to the prejoin screen and the loop knocks again. The first
-			// reload waits out the 6s backoff step, so a knock that admits
+			// reload waits out the 5s backoff step, so a knock that admits
 			// within a few seconds is never cut off by an early reload.
 			if lobbySince.IsZero() {
 				lobbySince = time.Now()
 			}
-			if waited := time.Since(lobbySince); waited >= computeReloadInterval(lobbyReloads+2) {
+			if waited := time.Since(lobbySince); waited >= reloadInterval(lobbyReloads+2) {
 				lobbyReloads++
 				s.log.Infof("[PIPELINE:meet] session %s: lobby never admitted after %s, re-requesting entry to knock again (attempt %d)",
 					s.ID, waited.Round(time.Second), lobbyReloads)
@@ -2162,7 +2213,7 @@ func (s *Session) joinMeeting() error {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
 				lobbySince = time.Now()
-				pace = 2 * time.Second
+				pace = reenterSettle
 			} else {
 				pace = lobbyPollInterval
 				s.logHostWait(&lastWaitNote, "lobby", "knocked, waiting for the host to admit it", lobbyReloads, hostWaitStarted)
@@ -2193,9 +2244,9 @@ func (s *Session) joinMeeting() error {
 			resetClick()
 			extendWaitForHost()
 			if kind == "host-not-started" {
-				s.setState(StateWaitingForAdmission, "[4/6] Meeting hasn't started yet: waiting for the host to start it")
+				s.setState(StateWaitingForAdmission, "[4/6] Meeting hasn't started yet: waiting for host to start it")
 			} else {
-				s.setState(StateWaitingForAdmission, "[4/6] Google won't let guests in yet — waiting for the host gate to lift")
+				s.setState(StateWaitingForAdmission, "[4/6] Google won't let guests in yet — waiting for host to let guests in")
 			}
 			// The blocked page also bounces back to Meet's home screen
 			// after ~60 s, so re-request entry on a bounded cadence
@@ -2206,13 +2257,13 @@ func (s *Session) joinMeeting() error {
 			interval := currentReloadWait
 			if time.Since(s.lastMeetLoad) >= interval {
 				reloadCount++
-				currentReloadWait = computeReloadInterval(reloadCount)
+				currentReloadWait = reloadInterval(reloadCount)
 				s.log.Infof("[PIPELINE:meet] session %s: meeting not accepting guests (%s), re-requesting entry (attempt %d, waited %s)",
 					s.ID, kind, reloadCount, time.Since(hostWaitStarted).Round(time.Second))
 				if err := reenter(reloadCount); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
-				pace = 2 * time.Second
+				pace = reenterSettle
 			} else {
 				// Nothing can change until the next re-request: wait it out
 				// (bounded, so admission is still noticed quickly).
@@ -2250,13 +2301,13 @@ func (s *Session) joinMeeting() error {
 			interval := currentReloadWait
 			if time.Since(s.lastMeetLoad) >= interval {
 				reloadCount++
-				currentReloadWait = computeReloadInterval(reloadCount)
+				currentReloadWait = reloadInterval(reloadCount)
 				s.log.Infof("[PIPELINE:meet] session %s: sign-in screen is the bounced home page, re-requesting entry as a guest (attempt %d, waited %s)",
 					s.ID, reloadCount, time.Since(hostWaitStarted).Round(time.Second))
 				if err := reenter(reloadCount); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
-				pace = 2 * time.Second
+				pace = reenterSettle
 			} else {
 				// Nothing can change until the next re-request: wait it out
 				// (bounded, so admission is still noticed quickly).
@@ -2314,7 +2365,7 @@ func (s *Session) joinMeeting() error {
 					}
 					botcheckSince = time.Now()
 					botcheckDiagDone = false
-					pace = 2 * time.Second
+					pace = reenterSettle
 				} else {
 					s.log.Warnf("[PIPELINE:meet] session %s: browser verification still unresolved after %d reloads: %s",
 						s.ID, botcheckReloads, s.dumpBotcheckDiagnostic())
@@ -2348,7 +2399,7 @@ func (s *Session) joinMeeting() error {
 			// Verify the dialog is gone before doing anything else: a
 			// fresh classification, not an assumption. Meet needs a beat
 			// to render the prejoin screen after the click.
-			if err := s.ctxSleep(1 * time.Second); err != nil {
+			if err := s.ctxSleep(500 * time.Millisecond); err != nil {
 				return err
 			}
 			afterStage, afterInfo := s.meetStage()
@@ -2360,7 +2411,7 @@ func (s *Session) joinMeeting() error {
 				}
 				pace = 2 * time.Second
 			} else {
-				pace = 900 * time.Millisecond
+				pace = joinPollPace
 			}
 		case "prejoin":
 			s.setState(StateJoining, "[4/6] Prejoin screen: preparing and joining")
@@ -2393,7 +2444,7 @@ func (s *Session) joinMeeting() error {
 			switch {
 			case namePresent && !filled:
 				s.log.Warnf("[PIPELINE:meet] session %s: guest name field is present but could not be filled; not clicking Join", s.ID)
-				pace = 900 * time.Millisecond
+				pace = joinPollPace
 			case !joinEnabled:
 				// A Join button that exists but stays disabled after the
 				// fill (or no Join button at all) means Google has not
@@ -2413,7 +2464,7 @@ func (s *Session) joinMeeting() error {
 				if waited := time.Since(noJoinSince); waited >= prejoinNoButtonTimeout {
 					return fmt.Errorf("meet join failed: the prejoin screen never offered a clickable Join button after %s (name filled: %v, button present: %v) — Google did not enable entry, so no Join click was ever possible", waited.Round(time.Second), filled, joinPresent)
 				}
-				pace = 900 * time.Millisecond
+				pace = joinPollPace
 			case !clickAt.IsZero() && unlandedClicks >= maxPrejoinClicks:
 				// The page swallowed click after click; only a full reload can
 				// move it forward — but only a bounded number of times. Past
@@ -2429,7 +2480,7 @@ func (s *Session) joinMeeting() error {
 				if err := reenter(prejoinReloads); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
-				pace = 2 * time.Second
+				pace = reenterSettle
 			case clickAt.IsZero() || time.Since(clickAt) >= clickRetryWait(clickLabel):
 				// First click on this page, or the previous click stayed
 				// unconfirmed past its label-aware budget: click again.
@@ -2448,12 +2499,12 @@ func (s *Session) joinMeeting() error {
 					s.setState(StateJoining, "[4/6] Joining the meeting…")
 					pace = joinClickPace
 				} else {
-					pace = 900 * time.Millisecond
+					pace = joinPollPace
 				}
 			default:
 				// A click is already in flight and still inside its
 				// label-aware budget: wait it out.
-				pace = 900 * time.Millisecond
+				pace = joinPollPace
 			}
 		default:
 			// Unknown/loading: a little patience.
@@ -2518,6 +2569,11 @@ func (s *Session) reopenMeet() error {
 	if meet == nil {
 		return errors.New("meet page is not available")
 	}
+	// Re-install the name-fill poller before the navigation: the script
+	// survives a same-tab navigation, but a fresh registration is
+	// harmless (the poller no-ops when already installed in the document)
+	// and covers a tab the loop replaced underneath it.
+	s.installNameFillPoller(meet)
 	if err := meet.Timeout(60 * time.Second).Navigate(s.MeetURL); err != nil {
 		return err
 	}

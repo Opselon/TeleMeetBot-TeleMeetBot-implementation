@@ -38,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       fonts-noto-core \
       fonts-noto-color-emoji \
       tzdata \
+      xvfb \
     && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
         -o /usr/local/bin/yt-dlp \
     && chmod 0755 /usr/local/bin/yt-dlp \
@@ -61,6 +62,11 @@ COPY --from=aiogram/telegram-bot-api:latest /usr/lib/libgcc_s.so.1 /usr/lib/
 
 COPY --from=build /out/telemeetbot /usr/local/bin/telemeetbot
 
+# Entrypoint starts Xvfb on :99 before the bot, so a headful Chromium
+# (browser.headless: false) has a real X display. See deploy/entrypoint.sh.
+COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
+
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin telemeet \
     && mkdir -p /data \
     && chown -R telemeet:telemeet /data
@@ -73,5 +79,5 @@ EXPOSE 18080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD curl -fsS http://127.0.0.1:18080/livez || exit 1
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["telemeetbot", "--config", "/data/telemeetbot.yml"]

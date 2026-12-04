@@ -44,6 +44,13 @@ func WithGoogleAuth(gauth *googleauth.Manager, onConnected func(userID int64, em
 	}
 }
 
+// WithLiveView attaches the live session-view service (/live).
+func WithLiveView(live *LiveService) Option {
+	return func(s *Server) {
+		s.live = live
+	}
+}
+
 // Server is the HTTP health surface.
 type Server struct {
 	addr            string
@@ -52,6 +59,7 @@ type Server struct {
 	server          *http.Server
 	gauth           *googleauth.Manager
 	onAuthConnected func(userID int64, email, name string)
+	live            *LiveService
 }
 
 // New builds the server (not yet listening).
@@ -76,6 +84,12 @@ func (s *Server) handler() http.Handler {
 	})
 	if s.gauth != nil {
 		mux.HandleFunc("/auth/google/callback", s.googleCallback)
+	}
+	if s.live != nil {
+		mux.HandleFunc("/live", s.live.handlePage)
+		mux.HandleFunc("/live/shot", s.live.handleShot)
+		mux.HandleFunc("/live/status", s.live.handleStatus)
+		mux.HandleFunc("/live/input", s.live.handleInput)
 	}
 	mux.HandleFunc("/", s.index)
 	return mux

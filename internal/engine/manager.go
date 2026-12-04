@@ -710,6 +710,9 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*Session, error)
 	// The browser launch for THIS session resolves the persistent profile from
 	// the owner key; set it before run() fires so the first launch sees it.
 	m.profileOwnerKey = m.cleanProfileOwner(req.Owner)
+	// The live view resolves a session by owner: record the same sanitized
+	// tag on the session itself.
+	s.owner = m.profileOwnerKey
 	m.mu.Unlock()
 
 	go s.run()
