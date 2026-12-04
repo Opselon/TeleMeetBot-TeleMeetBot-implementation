@@ -19,13 +19,17 @@ package bot
 // unknown, the bar and % are dropped and the message shows downloaded MB,
 // speed and elapsed time instead.
 //
-// Edits are throttled: at most one edit every switchProgressEditInterval,
-// and only when the rendered text actually changed — Telegram rate-limits
-// message edits, and a switch that takes 30s must not produce 30 edits.
+// Edits are throttled: at most one edit every telegramEditInterval (15s),
+// and only when the rendered text actually changed. The 1.5s interval the
+// progress loop used to have is still an edit storm when a switch runs long
+// (a 10-minute download would be 400 edits); 15s stays live while keeping
+// the chat far under Telegram's flood control, and the 429 backoff in
+// floodgate.go pauses the loop entirely while a block is active.
 // The progress UI is additive: it only observes the switch (via the
 // snapshot) and never touches the switch itself.
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -33,11 +37,6 @@ import (
 	"github.com/Opselon/TeleMeetBot/internal/engine"
 	"github.com/Opselon/TeleMeetBot/internal/media"
 )
-
-// switchProgressEditInterval is the fastest the progress message is edited.
-// Telegram tolerates roughly one edit per second per message; 1.5s stays
-// comfortably under the limit while still feeling live.
-const switchProgressEditInterval = 1500 * time.Millisecond
 
 // switchProgressBarWidth is the number of blocks in the progress bar.
 const switchProgressBarWidth = 10
@@ -136,6 +135,14 @@ func (b *Bot) runSwitchWithProgress(chatID int64, s *engine.Session, target engi
 	first := renderSwitchProgress(s.Snapshot(), target.URL, started)
 	msgID, err := b.api.Send(chatID, first, nil)
 	if err != nil {
+		if errors.Is(err, errFloodBlocked) {
+			// Telegram flood backoff (see floodgate.go): the gate already
+			// logged the block once. The switch itself still runs — the
+			// user asked for it — just without any Telegram message; the
+			// session card refreshes once the window expires.
+			_ = s.SwitchMedia(target.URL)
+			return
+		}
 		// Telegram would not take the progress message: fall back to the
 		// old behaviour (synchronous switch, outcome in a fresh message)
 		// instead of leaving the user with nothing at all.
@@ -147,7 +154,7 @@ func (b *Bot) runSwitchWithProgress(chatID int64, s *engine.Session, target engi
 	done := make(chan error, 1)
 	go func() { done <- s.SwitchMedia(target.URL) }()
 
-	ticker := time.NewTicker(switchProgressEditInterval)
+	ticker := time.NewTicker(b.editIntervalOrDefault())
 	defer ticker.Stop()
 	lastText := first
 	for {
@@ -171,7 +178,11 @@ func (b *Bot) runSwitchWithProgress(chatID int64, s *engine.Session, target engi
 			if err := b.api.Edit(chatID, msgID, text, nil); err != nil {
 				// A failed edit (rate limit, deleted message) must never
 				// break the switch: log it and keep polling — the final
-				// edit still lands.
+				// edit still lands. A flood-block refusal is silent: the
+				// gate already logged the block once.
+				if errors.Is(err, errFloodBlocked) {
+					continue
+				}
 				b.log.Warnf("switch progress edit: %v", err)
 				continue
 			}

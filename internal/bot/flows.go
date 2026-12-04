@@ -1269,7 +1269,8 @@ func (b *Bot) sendHealth(chatID int64) {
 
 // sendText is a small helper.
 func (b *Bot) sendText(chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) {
-	if _, err := b.api.Send(chatID, text, kb); err != nil {
+	if _, err := b.api.Send(chatID, text, kb); err != nil && !errors.Is(err, errFloodBlocked) {
+		// Flood backoff: the gate already logged the block once.
 		b.log.Warnf("send message: %v", err)
 	}
 }

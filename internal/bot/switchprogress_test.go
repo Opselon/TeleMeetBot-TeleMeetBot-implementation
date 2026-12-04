@@ -139,13 +139,16 @@ func TestRenderSwitchProgressPhases(t *testing.T) {
 // while the mock switch sleeps), finishing with the "now playing" edit.
 func TestSwitchProgressSuccessEditsOneMessage(t *testing.T) {
 	h := newHarness(t, []int64{123}, 5)
+	// Production edit interval is 15s; the test uses a short one so the
+	// ticker fires while the mock switch sleeps.
+	h.bot.editInterval = 500 * time.Millisecond
 	s := &engine.Session{
 		ID: "s-sw", MediaURL: "https://example.com/first.mp4",
 		MediaKind: engine.MediaDirect, TabTitle: "TeleMeet Media",
 	}
 	s.SetMediaPageForTesting(&rod.Page{})
 	s.SetSwitchRunForTesting(func(target engine.MediaTarget, stale func() bool) error {
-		// A slow switch: the 1.5s ticker must fire at least twice while
+		// A slow switch: the 500ms ticker must fire at least twice while
 		// this sleeps, so the progress message gets edited in place.
 		time.Sleep(3500 * time.Millisecond)
 		return nil

@@ -77,13 +77,16 @@ type Meetings interface {
 
 // Bot is the Telegram front end.
 type Bot struct {
-	api     API
-	cfg     *config.Config
-	eng     Engine
-	st      *store.Store
-	ms      Meetings
-	log     Logger
-	cfgPath string
+	api API
+	// editInterval overrides telegramEditInterval (test seam; zero means
+	// the production 15s). See editIntervalOrDefault.
+	editInterval time.Duration
+	cfg          *config.Config
+	eng          Engine
+	st           *store.Store
+	ms           Meetings
+	log          Logger
+	cfgPath      string
 
 	browserPath string
 	browserErr  string
@@ -178,7 +181,10 @@ func New(api API, cfg *config.Config, eng Engine, st *store.Store, ms Meetings, 
 		log = noopLogger{}
 	}
 	b := &Bot{
-		api:          api,
+		// Every outgoing call goes through the flood gate (see
+		// floodgate.go): a Telegram 429 blocks that chat's sends/edits
+		// until retry_after expires instead of hammering into the limit.
+		api:          newFloodGate(api, log, nil),
 		cfg:          cfg,
 		eng:          eng,
 		st:           st,
@@ -375,11 +381,24 @@ func (b *Bot) refreshAll() {
 	b.expireFlows()
 }
 
-// minCardEditInterval is the floor between two edits of the same card.
-// Telegram allows roughly one edit per second per chat; without a floor a
-// chatty state machine turns into an edit storm (and 429 retries) that burns CPU
-// on TLS handshakes rather than on streaming.
-const minCardEditInterval = 1200 * time.Millisecond
+// telegramEditInterval is the floor between two edits of the same Telegram
+// message (session card or switch-progress message). Telegram flood control
+// (HTTP 429 with retry_after of hours) is what froze the cards live: the
+// card was edited on every 3s refresh tick, forever. 15s keeps the card live
+// while staying an order of magnitude under Telegram's per-message edit
+// limits — and the refresh loop only ever edits when the rendered text
+// actually changed, so a quiet session costs no edits at all.
+const telegramEditInterval = 15 * time.Second
+
+// editIntervalOrDefault is the card/progress edit floor, with the test seam:
+// tests set editInterval to a short value instead of waiting out the
+// production 15s. A zero field means the production interval.
+func (b *Bot) editIntervalOrDefault() time.Duration {
+	if b.editInterval > 0 {
+		return b.editInterval
+	}
+	return telegramEditInterval
+}
 
 func (b *Bot) refreshCard(ref *cardRef, id engine.SessionID, text string, kb *tgbotapi.InlineKeyboardMarkup) {
 	b.mu.Lock()
@@ -387,7 +406,7 @@ func (b *Bot) refreshCard(ref *cardRef, id engine.SessionID, text string, kb *tg
 		b.mu.Unlock()
 		return
 	}
-	if !ref.lastEdit.IsZero() && time.Since(ref.lastEdit) < minCardEditInterval {
+	if !ref.lastEdit.IsZero() && time.Since(ref.lastEdit) < b.editIntervalOrDefault() {
 		// Leave ref.text stale so the next tick retries instead of dropping
 		// the update for good.
 		b.mu.Unlock()
@@ -395,6 +414,13 @@ func (b *Bot) refreshCard(ref *cardRef, id engine.SessionID, text string, kb *tg
 	}
 	b.mu.Unlock()
 	if err := b.api.Edit(ref.chat, ref.msg, text, kb); err != nil {
+		// Flood backoff (see floodgate.go): the gate already logged the
+		// block once. Drop the edit silently — no error count, no log
+		// line — and keep ref.text stale so the next tick retries after
+		// the window expires instead of hammering into the limit.
+		if errors.Is(err, errFloodBlocked) {
+			return
+		}
 		b.mu.Lock()
 		ref.errs++
 		errs := ref.errs
@@ -503,7 +529,9 @@ func (b *Bot) notifySession(id engine.SessionID, text string, final bool) {
 		return
 	}
 	_, err := b.api.Send(chat, text, nil)
-	if err != nil {
+	if err != nil && !errors.Is(err, errFloodBlocked) {
+		// Flood backoff: the gate already logged the block once; a blocked
+		// notice is dropped quietly, never retried into the limit.
 		b.log.Warnf("notify session %s: %v", id, err)
 	}
 }
@@ -580,7 +608,8 @@ func (b *Bot) RefreshLoop(ctx context.Context) { b.refreshLoop(ctx, 3*time.Secon
 // Broadcast sends a message to every admin chat (private chats share the user id).
 func (b *Bot) Broadcast(text string) {
 	for _, id := range b.cfg.AdminIDs() {
-		if _, err := b.api.Send(id, text, nil); err != nil {
+		if _, err := b.api.Send(id, text, nil); err != nil && !errors.Is(err, errFloodBlocked) {
+			// Flood backoff: the gate already logged the block once.
 			b.log.Warnf("broadcast to %d: %v", id, err)
 		}
 	}

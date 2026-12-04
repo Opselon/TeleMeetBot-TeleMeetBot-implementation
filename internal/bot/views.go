@@ -341,7 +341,10 @@ func sessionCardText(st engine.Status) string {
 		}
 		sb.WriteString(fmt.Sprintf("📋 Playlist: <b>%d / %d</b>\n", pos, st.QueueLength))
 	}
-	sb.WriteString(fmt.Sprintf("⏳ Elapsed: %s\n", health.FormatUptime(st.Elapsed())))
+	// Elapsed is quantized to the card edit interval: the ticking clock alone
+	// must not change the rendered text (and force an edit) every second.
+	// The displayed value only moves when an edit is due anyway.
+	sb.WriteString(fmt.Sprintf("⏳ Elapsed: %s\n", health.FormatUptime(st.Elapsed().Truncate(telegramEditInterval))))
 	if len(st.Stages) > 0 {
 		sb.WriteString("🧭 Pipeline: " + esc(stageTimingLine(st.Stages)) + "\n")
 	}
