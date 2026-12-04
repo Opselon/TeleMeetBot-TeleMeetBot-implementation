@@ -473,20 +473,11 @@ func (b *Bot) applyMediaSwitchTarget(chatID, userID int64, f *flow, target engin
 		return
 	}
 	b.clearFlow(userID)
-	b.sendText(chatID, fmt.Sprintf("🔀 Switching to <code>%s</code>…\n\nThe share stays up; only the shared tab changes.", esc(truncate(target.URL, 120))), nil)
-	if err := s.SwitchMedia(target.URL); err != nil {
-		b.log.Warnf("switch media %s: %v", s.ID, err)
-		// The engine rolled back to the previous media and the meeting is
-		// intact: the message must say exactly that, in user terms, with the
-		// classified reason instead of the raw extractor/transport diagnostic.
-		reason := media.FriendlyUserMessage(err)
-		text := "🔴 <b>Switch failed</b>\n\n" + esc(reason) +
-			"\n\nThe session kept streaming the previous track; retry with 🔀 Switch media."
-		b.sendText(chatID, text, sessionCardKB(s.Snapshot()))
-		return
-	}
-	st := s.Snapshot()
-	b.sendText(chatID, sessionCardText(st), sessionCardKB(st))
+	// Live switch progress: one message, edited as the switch advances
+	// (download bar + speed + ETA, then preparing / switching), finishing
+	// with "switched — now playing X". It only observes the switch; the
+	// switch itself is unchanged.
+	b.runSwitchWithProgress(chatID, s, target)
 }
 
 // startFlow begins the wizard. args optionally carries "/new <meet> [media]"

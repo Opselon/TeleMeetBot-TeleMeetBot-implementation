@@ -150,47 +150,11 @@ func (s *Session) prepareLocalMedia() error {
 	s.mu.Unlock()
 	s.setDetail("[1/6] Downloading media: starting")
 
-	unsub := mgr.SubscribeProgress(func(p mediateam.Progress) {
-		if p.ID == dlID || (p.URL != "" && p.URL == target.URL) {
-			pct := int(p.Percent)
-			if p.Percent < 0 {
-				if p.Total > 0 {
-					pct = int((p.Bytes * 100) / p.Total)
-					if pct > 100 {
-						pct = 100
-					}
-				} else {
-					pct = 0
-				}
-			}
-			eta := p.ETA
-			if eta == 0 {
-				eta = -1
-			}
-			stage := p.Stage
-			if stage == "" {
-				stage = mediateam.StageDownload
-			}
-			s.mu.Lock()
-			s.downloadProg = DownloadProgress{
-				Active:     !p.Done,
-				Bytes:      p.Bytes,
-				Total:      p.Total,
-				Speed:      p.Speed,
-				Percent:    pct,
-				Stage:      stage,
-				ETASeconds: eta,
-			}
-			s.mu.Unlock()
-			if p.Total > 0 {
-				s.setDetail(fmt.Sprintf("[1/6] Downloading media: %d%% (%s / %s · %s/s)",
-					pct, humanBytesI(p.Bytes), humanBytesI(p.Total), humanBytesI(p.Speed)))
-			} else if p.Bytes > 0 {
-				s.setDetail(fmt.Sprintf("[1/6] Downloading media: %s (%s/s)",
-					humanBytesI(p.Bytes), humanBytesI(p.Speed)))
-			}
-		}
-	})
+	// The subscription feeds s.downloadProg (and the card detail) from the
+	// media manager's real yt-dlp / fetch progress: bytes, total, speed,
+	// percent, stage and ETA. The same helper serves the switch download
+	// leg, so a mid-session switch reports live progress too.
+	unsub := s.subscribeDownloadProgress(dlID, target, "[1/6] Downloading media: ")
 	defer func() {
 		unsub()
 		s.mu.Lock()
@@ -247,6 +211,65 @@ func (s *Session) prepareLocalMedia() error {
 	// projection in Snapshot can confirm "via download").
 	s.setPhase(PhaseDownloaded, "", "download completed via "+res.Via)
 	return nil
+}
+
+// subscribeDownloadProgress feeds s.downloadProg from the media manager's
+// real yt-dlp / fetch progress (bytes, total, speed, percent, stage, ETA)
+// for one download id. It returns the unsubscribe function; the caller owns
+// both the subscription lifetime and the Active flag (set true before the
+// fetch, false when it ends). detailPrefix, when non-empty, is the detail
+// line written on the session card for each progress event (prepareLocalMedia
+// passes "[1/6] Downloading media: ", a switch passes its own prefix); an
+// empty prefix leaves the detail alone.
+func (s *Session) subscribeDownloadProgress(dlID string, target MediaTarget, detailPrefix string) func() {
+	mgr := s.mediaManager()
+	if mgr == nil || !mgr.Enabled() {
+		return func() {}
+	}
+	return mgr.SubscribeProgress(func(p mediateam.Progress) {
+		if p.ID == dlID || (p.URL != "" && p.URL == target.URL) {
+			pct := int(p.Percent)
+			if p.Percent < 0 {
+				if p.Total > 0 {
+					pct = int((p.Bytes * 100) / p.Total)
+					if pct > 100 {
+						pct = 100
+					}
+				} else {
+					pct = 0
+				}
+			}
+			eta := p.ETA
+			if eta == 0 {
+				eta = -1
+			}
+			stage := p.Stage
+			if stage == "" {
+				stage = mediateam.StageDownload
+			}
+			s.mu.Lock()
+			s.downloadProg = DownloadProgress{
+				Active:     !p.Done,
+				Bytes:      p.Bytes,
+				Total:      p.Total,
+				Speed:      p.Speed,
+				Percent:    pct,
+				Stage:      stage,
+				ETASeconds: eta,
+			}
+			s.mu.Unlock()
+			if detailPrefix == "" {
+				return
+			}
+			if p.Total > 0 {
+				s.setDetail(fmt.Sprintf("%s%d%% (%s / %s · %s/s)",
+					detailPrefix, pct, humanBytesI(p.Bytes), humanBytesI(p.Total), humanBytesI(p.Speed)))
+			} else if p.Bytes > 0 {
+				s.setDetail(fmt.Sprintf("%s%s (%s/s)",
+					detailPrefix, humanBytesI(p.Bytes), humanBytesI(p.Speed)))
+			}
+		}
+	})
 }
 
 // runDownload performs the fetch through the media manager.

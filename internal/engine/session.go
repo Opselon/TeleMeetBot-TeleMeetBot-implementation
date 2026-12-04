@@ -1744,6 +1744,16 @@ func (s *Session) watch() {
 			}
 		}
 
+		// Meet's "you are the only one here" prompt: answer "Stay in call"
+		// every time it appears, for the whole session. It runs on the
+		// watch tick (~2s), well inside Meet's ~2-minute auto-leave window.
+		// The bot never leaves on its own — only the user's Telegram stop
+		// ends a session. Gated on streaming/paused: the prompt only exists
+		// inside a live meeting, and the probe is a no-op otherwise.
+		if st := s.snapshotState(); st == StateStreaming || st == StatePaused {
+			s.checkAloneDialog()
+		}
+
 		// A closed browser means there is nothing left to monitor. rod's Eval
 		// requires function-form JS; a raw expression makes rod call
 		// (1).apply and "disconnects" a perfectly healthy session. One transient

@@ -74,7 +74,144 @@ func (s *Session) probeLeftMeeting() (*leftMeetingState, bool) {
 	return st, true
 }
 
-// decideMeetingExit maps a probe result to the recovery decision: exit when
+// ---- "You are the only one here" prompt ---------------------------------
+//
+// When the bot is the only person in a meeting for a few minutes, Meet shows
+// a prompt ("You're the only one here") with two options — leave, or stay.
+// If nobody answers within ~2 minutes, Meet removes the bot automatically.
+// The bot must NEVER leave a meeting on its own initiative: only the user's
+// Telegram stop ends a session. So the watch loop answers the prompt with
+// "Stay in call" every time it appears, for the whole session.
+//
+// Labels (Meet UI, en-US): the dialog text is "You're the only one here"
+// (also seen as "You are the only one here"); the stay button reads "Stay
+// in", "Stay in call" or "Stay in the call"; the leave button reads "Leave
+// now" or "Leave call". The matcher is deliberately asymmetric: it only
+// ever clicks a button whose label matches the stay pattern, and it never
+// clicks anything matching "leave" — if no stay button is found, it does
+// nothing and the prompt is left alone (the next check retries).
+//
+// A related pre-join dialog ("Are you still there? ... keep waiting to
+// join?") is NOT this one: that prompt appears in the lobby before joining
+// and is a different flow.
+
+// aloneDialogJS probes the Meet tab for the empty-call prompt. It returns
+// JSON: {alone: bool, stayLabel: string}. alone is true only when the
+// "only one here" text is visible AND a visible stay button exists.
+// stayLabel is the stay button's label, for the log.
+const aloneDialogJS = `() => {
+  const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  };
+  const labelOf = (el) => norm(el.getAttribute("aria-label") || el.getAttribute("data-tooltip") || el.innerText || el.textContent);
+  const body = document.body ? document.body.innerText : "";
+  const alone = /you(?:'re| are) the only one here|only one here/i.test(body);
+  if (!alone) return JSON.stringify({alone: false, stayLabel: ""});
+  const stayRe = /^(stay in|stay in call|stay in the call|stay)$/;
+  let stay = "";
+  for (const b of document.querySelectorAll("button, [role='button']")) {
+    if (!visible(b)) continue;
+    const lab = labelOf(b);
+    if (stayRe.test(lab)) { stay = lab; break; }
+  }
+  return JSON.stringify({alone: stay !== "", stayLabel: stay});
+}`
+
+// aloneDialogState is the parsed probe result.
+type aloneDialogState struct {
+	Alone     bool   `json:"alone"`
+	StayLabel string `json:"stayLabel"`
+}
+
+// probeAloneDialog evaluates the empty-call detector on the Meet tab. A probe
+// error (or a missing tab) reads as "no dialog" (nil, false): a transient
+// CDP hiccup must never cost a stay click, and the next check retries.
+func (s *Session) probeAloneDialog() (*aloneDialogState, bool) {
+	meet := s.meetTab()
+	if meet == nil {
+		return nil, false
+	}
+	res, err := meet.Timeout(5 * time.Second).Eval(aloneDialogJS)
+	if err != nil {
+		return nil, false
+	}
+	body := strings.TrimSpace(res.Value.Str())
+	if !strings.HasPrefix(body, "{") {
+		return nil, false
+	}
+	st := &aloneDialogState{}
+	if err := json.Unmarshal([]byte(body), st); err != nil {
+		return nil, false
+	}
+	return st, true
+}
+
+// aloneStayClickJS clicks the stay button of the empty-call prompt. It
+// re-matches the stay pattern in-page (the same matcher as the detector)
+// and clicks the first visible match; it returns the clicked label, or ""
+// when no stay button was found. It never clicks a leave button.
+const aloneStayClickJS = `() => {
+  const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  };
+  const labelOf = (el) => norm(el.getAttribute("aria-label") || el.getAttribute("data-tooltip") || el.innerText || el.textContent);
+  const stayRe = /^(stay in|stay in call|stay in the call|stay)$/;
+  for (const b of document.querySelectorAll("button, [role='button']")) {
+    if (!visible(b)) continue;
+    const lab = labelOf(b);
+    if (stayRe.test(lab)) { b.click(); return lab; }
+  }
+  return "";
+}`
+
+// clickStayInCall answers the empty-call prompt with "Stay in call". It
+// returns (clicked, label): clicked is true only when a stay button was
+// actually pressed. A missing tab, a missing dialog, or a probe error all
+// return false — the caller retries on the next check.
+func (s *Session) clickStayInCall() (bool, string) {
+	meet := s.meetTab()
+	if meet == nil {
+		return false, ""
+	}
+	res, err := meet.Timeout(8 * time.Second).Eval(aloneStayClickJS)
+	if err != nil {
+		return false, ""
+	}
+	label := strings.TrimSpace(res.Value.Str())
+	return label != "", label
+}
+
+// checkAloneDialog is the watch loop's empty-call answer: when Meet shows
+// the "you are the only one here" prompt, click "Stay in call". It runs on
+// the watch tick (~2s), so a prompt that comes back is answered again — and
+// the steady state. It never fails the session and never leaves.
+func (s *Session) checkAloneDialog() {
+	st, ok := s.probeAloneDialog()
+	if !ok || st == nil || !st.Alone {
+		return
+	}
+	clicked, label := s.clickStayInCall()
+	if clicked {
+		s.logger().Infof("[PIPELINE:meet] session %s: empty-call prompt answered — stayed in call (%q)", s.ID, label)
+		return
+	}
+	// The detector saw the prompt but the clicker found no stay button
+	// (a label variant, or the dialog vanished between probe and click).
+	// Log once per appearance so the operator can see it; the next check
+	// retries, and the bot never leaves on its own.
+	s.logger().Warnf("[PIPELINE:meet] session %s: empty-call prompt visible but no stay button found (label=%q) — staying anyway", s.ID, st.StayLabel)
+}
+
 // the tab is demonstrably out of the meeting, continue when in a meeting or
 // when the probe cannot tell. Pure function so the table test pins it.
 func decideMeetingExit(st *leftMeetingState, probeOK bool) error {

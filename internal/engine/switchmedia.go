@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
+
+	"github.com/go-rod/rod/lib/proto"
 
 	mediateam "github.com/Opselon/TeleMeetBot/internal/media"
 )
@@ -144,6 +147,9 @@ func (s *Session) runSwitch(target MediaTarget, stale func() bool) error {
 	}
 	s.emit(EventState, "media switched to "+target.URL)
 	log.Infof("[PIPELINE:switch] session %s: media switched (share untouched) %q → %q", s.ID, truncateStr(oldURL, 60), truncateStr(target.URL, 60))
+	// The new track is playing: drop the previous video's cached segments
+	// so the stream does not lag on stale cache. Best-effort, never fatal.
+	s.clearMediaCache()
 	return nil
 }
 
@@ -168,6 +174,19 @@ func (s *Session) applySwitch(target MediaTarget, stale func() bool) error {
 		dlID := fmt.Sprintf("ses-%s-g%d", s.ID, gen)
 		mgr := s.mediaManager()
 		if mgr != nil && mgr.Enabled() {
+			// The switch download reports live progress (bytes, speed, ETA)
+			// into s.downloadProg, exactly like the initial download — the
+			// Telegram switch-progress UI reads it from the snapshot.
+			s.mu.Lock()
+			s.downloadProg = DownloadProgress{Active: true}
+			s.mu.Unlock()
+			unsub := s.subscribeDownloadProgress(dlID, target, "Switching media: downloading ")
+			defer func() {
+				unsub()
+				s.mu.Lock()
+				s.downloadProg.Active = false
+				s.mu.Unlock()
+			}()
 			res, err := s.runDownloadWithID(s.downloadCtx(), mgr, target, dlID)
 			if err != nil {
 				s.logger().Warnf("[PIPELINE:switch] session %s: download switch media failed (%v), falling back to direct browser navigation", s.ID, err)
@@ -250,7 +269,54 @@ func (s *Session) applySwitch(target MediaTarget, stale func() bool) error {
 		s.freeLocalMediaEntry(oldToFree, "switch media completed")
 	}
 
+	// Belt and braces: the switch must leave ONLY the currently-playing
+	// media on disk. The old file is freed above; the purge also removes
+	// any residue the swap itself could not see — superseded generations,
+	// their subtitle sidecars, and untracked .part/.tmp artifacts — so the
+	// downloads dir cannot accumulate across switches. The TTL janitor
+	// stays as the backstop for anything this misses.
+	s.purgeStaleSessionMedia()
+
 	return nil
+}
+
+// purgeStaleSessionMedia deletes every managed file this session downloaded
+// except the one currently playing (s.localFile). It runs after a successful
+// switch, so the downloads directory holds only the current media — never
+// the 12–13-video accumulation that made the stream lag. Best-effort: a
+// purge failure never fails the switch.
+func (s *Session) purgeStaleSessionMedia() {
+	mgr := s.mediaManager()
+	if mgr == nil || !mgr.Enabled() {
+		return
+	}
+	s.mu.RLock()
+	keepID := ""
+	if s.localFile != nil {
+		keepID = s.localFile.id
+	}
+	s.mu.RUnlock()
+	if n := mgr.RemoveSessionFiles(s.downloadID(), keepID); n > 0 {
+		s.logger().Infof("[PIPELINE:session] session %s: switch purge removed %d stale managed file(s), keeping %q", s.ID, n, keepID)
+	}
+}
+
+// clearMediaCache drops Chromium's HTTP cache on the media tab after a
+// successful switch, so the previous video's cached segments cannot make
+// the new track stutter. Best-effort and non-fatal: a failed clear is
+// logged, never surfaced. It clears the HTTP cache only (no cookies, no
+// storage, no WebRTC state), so the Meet call is untouched; a bare
+// zero-value page (unit tests) is skipped via pageBindable.
+func (s *Session) clearMediaCache() {
+	media := s.mediaTab()
+	if media == nil || !s.pageBindable(media) {
+		return
+	}
+	if err := (proto.NetworkClearBrowserCache{}).Call(media.Timeout(3 * time.Second)); err != nil {
+		s.logger().Warnf("[PIPELINE:session] session %s: clear browser cache after switch: %v", s.ID, err)
+		return
+	}
+	s.logger().Infof("[PIPELINE:session] session %s: browser cache cleared after switch", s.ID)
 }
 
 // freeUnleasedResult cleans up a download result the session never adopted

@@ -716,6 +716,101 @@ func (m *Manager) Remove(id string) error {
 	return nil
 }
 
+// RemoveSessionFiles deletes every managed entry (and file) whose id belongs
+// to the session id stem prefix, EXCEPT the entry keepID and its sidecars.
+// It is the "only the currently-playing media stays on disk" guarantee for a
+// video switch: after the new track is adopted, everything the session
+// downloaded earlier — superseded generations, their subtitle sidecars, and
+// any residue Remove() would have missed — is freed at once, instead of
+// waiting for the TTL janitor. The keep entry is never touched, so the file
+// currently playing cannot be deleted by its own switch. Returns how many
+// managed entries were removed.
+func (m *Manager) RemoveSessionFiles(prefix, keepID string) int {
+	if m == nil || !m.opts.Enabled {
+		return 0
+	}
+	prefix = strings.TrimSpace(prefix)
+	keepID = strings.TrimSpace(keepID)
+	if prefix == "" {
+		return 0
+	}
+	if err := m.entries.load(); err != nil {
+		m.log.Warnf("[PIPELINE:download] remove session files %s: cannot read manifest: %v", prefix, err)
+	}
+	keep := func(id string) bool {
+		if keepID == "" {
+			return false
+		}
+		return id == keepID || strings.HasPrefix(id, keepID+"-") || strings.HasPrefix(id, keepID+".")
+	}
+	belongs := func(id string) bool {
+		return id == prefix || strings.HasPrefix(id, prefix+"-") || strings.HasPrefix(id, prefix+".")
+	}
+	// The keep file's on-disk name (for the residue sweep below): the
+	// manifest entry's basename when known, else the id-prefix rule.
+	keepName := ""
+	if keepID != "" {
+		if e, ok := m.entries.Get(keepID); ok {
+			keepName = filepath.Base(e.Path)
+		}
+	}
+	removed, err := m.entries.RemoveIf(func(e Entry) bool {
+		return belongs(e.ID) && !keep(e.ID)
+	})
+	if err != nil {
+		m.log.Warnf("[PIPELINE:download] remove session files %s: cannot persist manifest: %v", prefix, err)
+	}
+	n := len(removed)
+	for _, entry := range removed {
+		// Best-effort: the file may already be gone (a sibling entry's
+		// residue sweep deletes "<id>-*" names, which covers sidecars).
+		m.deleteManaged(entry.Path, "switch media: only current media stays")
+		// NOTE: no sweepIDFiles(entry.ID) here — a per-entry sweep
+		// matches by NAME prefix, and the session's base id is a prefix
+		// of every generation id ("ses-<id>" vs "ses-<id>-g3"), so
+		// sweeping the old entry would delete the NEW file the switch
+		// just adopted. The directory sweep below covers the same
+		// residue with the keep exclusion.
+	}
+	// Untracked residue for the whole session stem (a crashed or superseded
+	// download that never reached the manifest). The sweep is name-based,
+	// so the keep file is excluded by exact name and by id prefix — a raw
+	// sweepIDFiles(prefix) would delete it, because the keep file's name
+	// starts with "<prefix>-".
+	if ents, err := os.ReadDir(m.opts.Dir); err == nil {
+		for _, ent := range ents {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if name == manifestName || name == manifestName+".tmp" || strings.HasPrefix(name, manifestName+".corrupt") {
+				continue
+			}
+			// Keep exclusion: the current file, its sidecars, and any
+			// temp artifact of the current download. The Contains rule
+			// applies only to .tmp names (the id is embedded mid-name
+			// there); regular files use the prefix rule, so generation
+			// "g11" is never mistaken for the keep generation "g1".
+			if keepName != "" && name == keepName {
+				continue
+			}
+			if keepID != "" && (strings.HasPrefix(name, keepID+"-") || strings.HasPrefix(name, keepID+".") ||
+				(strings.HasPrefix(name, ".tmp-") && strings.Contains(name, keepID))) {
+				continue
+			}
+			// Session residue: a file of this session stem, or a fetch
+			// temp file (.tmp-<id>-*) of this session.
+			isSessionFile := strings.HasPrefix(name, prefix+"-") || strings.HasPrefix(name, prefix+".")
+			isSessionTmp := strings.HasPrefix(name, ".tmp-") && strings.Contains(name, prefix)
+			if !isSessionFile && !isSessionTmp {
+				continue
+			}
+			m.deleteManaged(filepath.Join(m.opts.Dir, name), "switch media: session residue")
+		}
+	}
+	return n
+}
+
 // RegisterLocal registers an already-downloaded file (one that did not come
 // through Download — e.g. a file ingested from Telegram through the Bot API)
 // with the manifest and the loopback file server, and returns the loopback
@@ -851,6 +946,22 @@ func (m *Manager) sweepIDFiles(id string) int {
 	if err != nil {
 		return 0
 	}
+	// Never delete a file the manifest still tracks. The name rules below
+	// are prefix/contains matches, and a session's base id is a prefix of
+	// every generation id ("ses-<id>" vs "ses-<id>-g3"): sweeping the old
+	// file after a switch used to delete the NEW file the switch had just
+	// adopted, because its name contains the old id. A file whose entry
+	// is still tracked belongs to a live playback (or another session) and
+	// is never residue. The freed entry itself is already removed from
+	// the manifest by the caller, so its own file stays untracked and is
+	// still swept.
+	if err := m.entries.load(); err != nil {
+		m.log.Warnf("[PIPELINE:download] sweep id files %s: cannot read manifest: %v", id, err)
+	}
+	tracked := make(map[string]struct{})
+	for _, e := range m.entries.All() {
+		tracked[filepath.Clean(e.Path)] = struct{}{}
+	}
 	n := 0
 	for _, ent := range ents {
 		if ent.IsDir() {
@@ -860,6 +971,9 @@ func (m *Manager) sweepIDFiles(id string) int {
 		if strings.HasPrefix(name, id+".") || strings.HasPrefix(name, id+"-") ||
 			(strings.HasPrefix(name, ".tmp-") && strings.Contains(name, id)) ||
 			(len(id) > 4 && strings.Contains(name, id)) {
+			if _, ok := tracked[filepath.Join(m.opts.Dir, name)]; ok {
+				continue
+			}
 			if m.deleteManaged(filepath.Join(m.opts.Dir, name), "sweep id files") {
 				n++
 			}
