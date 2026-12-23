@@ -362,3 +362,49 @@ func TestRecordDownloadDurationReplacesTagSpan(t *testing.T) {
 		t.Fatalf("step 1 = %vs, want the measured download duration (~29.6s), not the tag span", got)
 	}
 }
+
+// TestIntegrationSigninDialogGuestClickFromBackgroundTab (2026-12-23,
+// session s-0f7b8964): the media tab was foreground and the Meet tab
+// backgrounded; Google ignored all 3 "Continue as guest" clicks made on
+// the hidden tab, and the join failed with "dialog would not dismiss".
+// Proven live: the same click works the moment the Meet tab is brought
+// to the front. The fake mirrors that: the guest click only counts while
+// the document has focus. Pre-fix the handler never activated the Meet
+// tab, so every click was swallowed; the fix activates it before clicking.
+func TestIntegrationSigninDialogGuestClickFromBackgroundTab(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	pageHTML := strings.Replace(fakeSigninDialogPage,
+		"document.getElementById('guest').addEventListener('click', function () {\n    window.__guestClicks++;",
+		"document.getElementById('guest').addEventListener('click', function () {\n    if (!document.hasFocus()) return;\n    window.__guestClicks++;", 1)
+	if pageHTML == fakeSigninDialogPage {
+		t.Fatal("fake page patch did not apply")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(pageHTML))
+	}))
+	defer srv.Close()
+
+	b, closeFn := newTestBrowser(t)
+	defer closeFn()
+	page := openPage(t, b, srv.URL+"/lookup/abc-defg-hij")
+	// The media leg's tab takes the foreground, backgrounding Meet —
+	// exactly the s-0f7b8964 arrangement.
+	media := openPage(t, b, srv.URL+"/media")
+	if _, err := media.Activate(); err != nil {
+		t.Fatalf("activate media tab: %v", err)
+	}
+	s := newJoinTestSession(page, srv.URL+"/lookup/abc-defg-hij", 30, 30, t)
+
+	if err := s.joinMeeting(); err != nil {
+		t.Fatalf("joinMeeting failed with Meet tab backgrounded behind media tab: %v", err)
+	}
+	if got := evaluate(t, page, `String(window.__guestClicks)`); got != "1" {
+		t.Fatalf("Continue as guest effective clicks = %s, want exactly 1", got)
+	}
+	if got := evaluate(t, page, `String(window.__joinClicks)`); got != "1" {
+		t.Fatalf("Join now clicked %s times, want exactly 1", got)
+	}
+}
