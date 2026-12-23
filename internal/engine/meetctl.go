@@ -579,6 +579,11 @@ func (s *Session) clickGotIt() bool {
 	if meet == nil {
 		return false
 	}
+	// Google ignores dialog clicks made on a backgrounded tab (proven
+	// live 2026-12-23, session s-0f7b8964: the media tab was foreground
+	// and every "Continue as guest" click was swallowed). Bring the Meet
+	// tab to the front before clicking, like the prejoin entry does.
+	s.activateMeetTab()
 	res, err := meet.Timeout(4 * time.Second).Eval(`() => {
   const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
   const els = Array.from(document.querySelectorAll('button, [role=button], div[role=button]'));
@@ -619,6 +624,13 @@ func (s *Session) clickContinueAsGuest() bool {
 	if meet == nil {
 		return false
 	}
+	// Google ignores dialog clicks made on a backgrounded tab (proven
+	// live 2026-12-23, session s-0f7b8964: the media tab was foreground,
+	// the Meet tab backgrounded, and all 3 "Continue as guest" clicks
+	// had no effect; the same click dismissed the dialog the moment the
+	// Meet tab was brought to the front). Activate before clicking,
+	// like the prejoin and botcheck entries already do.
+	s.activateMeetTab()
 	res, err := meet.Timeout(4 * time.Second).Eval(`() => {
   const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
   const els = Array.from(document.querySelectorAll('button, [role=button], div[role=button]'));
