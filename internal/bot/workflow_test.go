@@ -73,6 +73,55 @@ func TestWorkflowTransitionsAndValidation(t *testing.T) {
 	}
 }
 
+// Link order must not matter: a media link sent at the saved-meetings
+// picker is staged (not rejected as "not a Google Meet link"), re-sending
+// it does not repeat the menu, and the Meet link then goes to review.
+func TestMediaFirstAtPickerStagesAndReviews(t *testing.T) {
+	h := newHarnessWithSettings(t, []int64{42}, 2)
+
+	h.callback(42, cbNew)
+	h.message(42, validMedia)
+	f := h.bot.getFlow(42)
+	if f == nil || f.step != stepMeetPick || f.media != validMedia {
+		t.Fatalf("media at picker not staged: %+v", f)
+	}
+	if got := h.api.lastSent().text; !strings.Contains(got, "Media staged") {
+		t.Fatalf("no staged acknowledgement: %q", got)
+	}
+
+	h.message(42, validMedia)
+	if got := h.api.lastSent().text; !strings.Contains(got, "already staged") || strings.Contains(got, "Saved meetings") {
+		t.Fatalf("duplicate media repeated the menu: %q", got)
+	}
+
+	h.message(42, validMeet)
+	if f := h.bot.getFlow(42); f == nil || f.step != stepNone || f.meet != normalizedMeet || f.media != validMedia {
+		t.Fatalf("meet after staged media did not reach review: %+v", f)
+	}
+	if got := h.api.lastSent().text; !strings.Contains(got, "Ready to launch") {
+		t.Fatalf("review card not shown: %q", got)
+	}
+}
+
+// A Meet link sent at the media step updates the meeting instead of
+// failing media classification.
+func TestMeetLinkAtMediaStepUpdatesMeet(t *testing.T) {
+	h := newHarnessWithSettings(t, []int64{42}, 2)
+
+	h.callback(42, cbNew)
+	h.message(42, validMeet)
+	h.message(42, "https://meet.google.com/xyz-uvwx-rst")
+	f := h.bot.getFlow(42)
+	want, _ := engine.NormalizeMeetURL("https://meet.google.com/xyz-uvwx-rst")
+	if f == nil || f.step != stepMedia || f.meet != want {
+		t.Fatalf("meet link at media step not applied: %+v", f)
+	}
+	h.message(42, validMedia)
+	if f := h.bot.getFlow(42); f == nil || f.step != stepNone {
+		t.Fatalf("wizard did not reach review: %+v", f)
+	}
+}
+
 func TestReviewEditButtonsPreserveInput(t *testing.T) {
 	h := newHarnessWithSettings(t, []int64{42}, 2)
 	runWizardToReview(t, h, 42)

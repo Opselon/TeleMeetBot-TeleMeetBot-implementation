@@ -143,9 +143,18 @@ func (b *Bot) pickSavedMeet(chatID, userID int64, msgID int, id int64) {
 		b.log.Warnf("[PIPELINE:meetings] pick %d by %d: %v", id, userID, err)
 		return
 	}
+	// Preserve media staged before the picker (link order must not
+	// matter): with both links known the wizard goes straight to review.
 	f := &flow{step: stepMedia, meet: m.MeetURL, meetName: m.Name}
-	b.setFlow(userID, f)
+	if prev := b.getFlow(userID); prev != nil {
+		f.media, f.mediaKind, f.mediaID, f.queue = prev.media, prev.mediaKind, prev.mediaID, prev.queue
+	}
 	_ = b.api.AnswerCallback("", "selected: "+truncate(m.Name, 40))
+	if f.media != "" {
+		b.sendReviewCard(chatID, userID, f, engineKindOf(f.mediaKind))
+		return
+	}
+	b.setFlow(userID, f)
 	_ = b.api.Edit(chatID, msgID, flowText(stepMedia, m.MeetURL), cancelKB())
 }
 
@@ -169,7 +178,11 @@ func (b *Bot) handleMeetCallback(chatID, userID int64, msgID int, data string) {
 	switch {
 	case data == cbMeetNew:
 		_ = b.api.AnswerCallback("", "enter a meet link")
-		b.setFlow(userID, &flow{step: stepMeet})
+		f := &flow{step: stepMeet}
+		if prev := b.getFlow(userID); prev != nil {
+			f.media, f.mediaKind, f.mediaID, f.queue = prev.media, prev.mediaKind, prev.mediaID, prev.queue
+		}
+		b.setFlow(userID, f)
 		_ = b.api.Edit(chatID, msgID, flowText(stepMeet, ""), cancelKB())
 	case data == cbMeetList:
 		_ = b.api.AnswerCallback("", "")
