@@ -305,20 +305,31 @@ func (b *Bot) stepInput(chatID, userID int64, f *flow, text string) {
 	switch f.step {
 	case stepMeetPick:
 		// The picker is up; a typed link is accepted as the meet link and
-		// the flow continues at media selection.
+		// the flow continues at media selection. A media link sent here is
+		// staged instead of rejected: link order must not matter.
 		normalized, err := engine.NormalizeMeetURL(text)
 		if err != nil {
-			b.sendText(chatID, "❌ "+esc(err.Error())+"\n\nSend a Meet link like <code>meet.google.com/abc-defg-hij</code>, or pick a saved meeting.", cancelKB())
+			if b.stageMediaAwaitingMeet(chatID, userID, f, text) {
+				return
+			}
+			b.sendText(chatID, "❌ "+esc(err.Error())+"\n\nSend a Meet link like <code>meet.google.com/abc-defg-hij</code>, pick a saved meeting, or send a media link first.", cancelKB())
 			return
 		}
 		f.meet = normalized
+		if strings.TrimSpace(f.media) != "" {
+			b.sendReviewCard(chatID, userID, f, engineKindOf(f.mediaKind))
+			return
+		}
 		f.step = stepMedia
 		b.setFlow(userID, f)
 		b.sendText(chatID, flowText(stepMedia, f.meet), cancelKB())
 	case stepMeet:
 		normalized, err := engine.NormalizeMeetURL(text)
 		if err != nil {
-			b.sendText(chatID, "❌ "+esc(err.Error())+"\n\nSend a Meet link like <code>meet.google.com/abc-defg-hij</code>.", cancelKB())
+			if b.stageMediaAwaitingMeet(chatID, userID, f, text) {
+				return
+			}
+			b.sendText(chatID, "❌ "+esc(err.Error())+"\n\nSend a Meet link like <code>meet.google.com/abc-defg-hij</code>, or send a media link first.", cancelKB())
 			return
 		}
 		f.meet = normalized
@@ -348,6 +359,14 @@ func (b *Bot) stepInput(chatID, userID int64, f *flow, text string) {
 		b.setFlow(userID, f)
 		b.sendText(chatID, flowText(stepMedia, f.meet), cancelKB())
 	case stepMedia:
+		// A Meet link sent at the media step updates the meeting instead
+		// of failing media classification: link order must not matter.
+		if normalized, merr := engine.NormalizeMeetURL(text); merr == nil {
+			f.meet = normalized
+			b.setFlow(userID, f)
+			b.sendText(chatID, "📌 Meet link updated.\n\n"+flowText(stepMedia, f.meet), cancelKB())
+			return
+		}
 		target, err := b.classify(text)
 		if err != nil {
 			b.sendText(chatID, "❌ "+esc(err.Error())+"\n\nSend an http(s) media link.", cancelKB())
@@ -362,6 +381,59 @@ func (b *Bot) stepInput(chatID, userID int64, f *flow, text string) {
 		b.clearFlow(userID)
 		b.sendText(chatID, "Wizard restarted. Send a Meet link, or /cancel.", mainMenuKB())
 	}
+}
+
+// stageMediaAwaitingMeet accepts a media link while the wizard is still
+// waiting for the Meet link (picker or meet step) and stages it, so the
+// user can send the two links in any order. It returns false when the text
+// is not a classifiable media link, leaving the caller to show the Meet
+// validation error. Re-sending the already-staged link gets one short
+// acknowledgement, never another full menu.
+func (b *Bot) stageMediaAwaitingMeet(chatID, userID int64, f *flow, text string) bool {
+	urls := extractURLs(text)
+	if len(urls) == 0 {
+		return false
+	}
+	target, err := b.classify(urls[0])
+	if err != nil {
+		return false
+	}
+	if f.media == target.URL {
+		b.sendText(chatID, "🎞 That media is already staged — now pick a saved meeting or send a Meet link.", cancelKB())
+		return true
+	}
+	f.media = target.URL
+	f.mediaKind = string(target.Kind)
+	for _, extra := range urls[1:] {
+		seen := extra == f.media
+		for _, q := range f.queue {
+			if q == extra {
+				seen = true
+			}
+		}
+		if !seen {
+			f.queue = append(f.queue, extra)
+		}
+	}
+	b.setFlow(userID, f)
+	if f.step == stepMeetPick {
+		saved := b.savedMeetings(userID)
+		b.sendText(chatID, "🎞 <b>Media staged</b>\n\n<code>"+esc(truncate(target.URL, 70))+"</code>\n\n"+meetPickerText(b.api.BotUsername(), saved), meetPickerKB(saved))
+		return true
+	}
+	b.sendText(chatID, "🎞 <b>Media staged</b>\n\n<code>"+esc(truncate(target.URL, 70))+"</code>\n\nNow send a Google Meet link to launch.", cancelKB())
+	return true
+}
+
+// sendReviewCard renders the launch confirmation for a wizard that has
+// both links, whatever order they arrived in.
+func (b *Bot) sendReviewCard(chatID, userID int64, f *flow, kind engine.MediaKind) {
+	f.step = stepNone
+	f.mediaKind = string(kind)
+	b.setFlow(userID, f)
+	u := b.userSettings(userID)
+	guestName, _ := b.effectiveGuestName(userID)
+	b.sendText(chatID, confirmText(f.meet, f.media, kind, u.AudioLang, u.MediaMode, u.QualityPolicy, guestName, b.hasGoogleAccount(userID)), confirmKB(u.AudioLang, u.MediaMode, u.QualityPolicy, b.hasGoogleAccount(userID)))
 }
 
 // classify validates and classifies a media link, using a live HTTP probe so

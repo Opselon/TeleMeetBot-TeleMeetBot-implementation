@@ -247,6 +247,15 @@ func main() {
 func run(cfg *config.Config, cfgPath string, log *slogLogger) error {
 	log.Infof("TeleMeetBot %s starting (config %s)", config.Version, cfgPath)
 
+	// Single-instance guard: two processes polling the same bot token
+	// duplicate every menu and corrupt the local Bot API auth key
+	// (AUTH_KEY_DUPLICATED). Fail fast instead.
+	releaseLock, err := acquireInstanceLock(cfg.Paths.DataDir)
+	if err != nil {
+		return err
+	}
+	defer releaseLock()
+
 	// Termination signals: SIGINT/SIGTERM on Unix; on Windows SIGTERM cannot
 	// be caught, so the context listens for os.Interrupt (Ctrl+C / Ctrl+Break)
 	// and the service stop event instead.
