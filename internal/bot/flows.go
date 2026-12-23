@@ -361,7 +361,7 @@ func (b *Bot) stepInput(chatID, userID int64, f *flow, text string) {
 	case stepMedia:
 		// A Meet link sent at the media step updates the meeting instead
 		// of failing media classification: link order must not matter.
-		if normalized, merr := engine.NormalizeMeetURL(text); merr == nil {
+		if normalized, merr := engine.NormalizeMeetURL(text); merr == nil && strings.Contains(text, "meet.google.com") {
 			f.meet = normalized
 			b.setFlow(userID, f)
 			b.sendText(chatID, "📌 Meet link updated.\n\n"+flowText(stepMedia, f.meet), cancelKB())
@@ -393,6 +393,13 @@ func (b *Bot) stageMediaAwaitingMeet(chatID, userID int64, f *flow, text string)
 	urls := extractURLs(text)
 	if len(urls) == 0 {
 		return false
+	}
+	// Other meeting platforms are a wrong-Meet-link mistake, not media:
+	// keep the validation error for them instead of staging the page.
+	for _, host := range []string{"zoom.us", "teams.microsoft.com", "teams.live.com", "webex.com", "meet.jit.si"} {
+		if strings.Contains(urls[0], host) {
+			return false
+		}
 	}
 	target, err := b.classify(urls[0])
 	if err != nil {
