@@ -40,9 +40,12 @@ func (noopLogger) Errorf(string, ...interface{}) {}
 
 // cardRef points at a dashboard message that mirrors a session.
 type cardRef struct {
-	chat     int64
-	msg      int
-	text     string
+	chat int64
+	msg  int
+	text string
+	// state is the session state the card last rendered; a state change
+	// bypasses the edit-interval floor so transitions show promptly.
+	state    string
 	fixedAt  time.Time
 	lastEdit time.Time
 	errs     int
@@ -77,13 +80,16 @@ type Meetings interface {
 
 // Bot is the Telegram front end.
 type Bot struct {
-	api     API
-	cfg     *config.Config
-	eng     Engine
-	st      *store.Store
-	ms      Meetings
-	log     Logger
-	cfgPath string
+	api API
+	// editInterval overrides telegramEditInterval (test seam; zero means
+	// the production 15s). See editIntervalOrDefault.
+	editInterval time.Duration
+	cfg          *config.Config
+	eng          Engine
+	st           *store.Store
+	ms           Meetings
+	log          Logger
+	cfgPath      string
 
 	browserPath string
 	browserErr  string
@@ -128,6 +134,24 @@ type Bot struct {
 	updateQueue chan tgbotapi.Update
 	// gcLast is the last rate-limiter GC time (unix seconds, atomic).
 	gcLast atomic.Int64
+	// pendingDeliveries holds final-state messages the flood gate refused;
+	// they are delivered once the chat's 429 window expires (see
+	// enqueuePendingDelivery). Guarded by mu.
+	pendingDeliveries []pendingDelivery
+	// pendingRetryArmed is true while a flush timer is scheduled.
+	pendingRetryArmed bool
+	// floodRetryDelay overrides the pending-delivery retry delay (test
+	// seam; zero means derive it from the gate's remaining window).
+	floodRetryDelay time.Duration
+}
+
+// pendingDelivery is one deferred Telegram message: msg == 0 sends a new
+// message, otherwise the message is edited in place.
+type pendingDelivery struct {
+	chat int64
+	msg  int
+	text string
+	kb   *tgbotapi.InlineKeyboardMarkup
 }
 
 // Option customizes a Bot after the required dependencies are wired.
@@ -167,7 +191,10 @@ func New(api API, cfg *config.Config, eng Engine, st *store.Store, ms Meetings, 
 		log = noopLogger{}
 	}
 	b := &Bot{
-		api:          api,
+		// Every outgoing call goes through the flood gate (see
+		// floodgate.go): a Telegram 429 blocks that chat's sends/edits
+		// until retry_after expires instead of hammering into the limit.
+		api:          newFloodGate(api, log, nil),
 		cfg:          cfg,
 		eng:          eng,
 		st:           st,
@@ -358,25 +385,53 @@ func (b *Bot) refreshAll() {
 		}
 		text := sessionCardText(st)
 		kb := sessionCardKB(st)
-		b.refreshCard(ref, st.ID, text, kb)
+		b.refreshCardState(ref, st.ID, text, kb, st.State)
 	}
 	// Expire stale flows.
 	b.expireFlows()
 }
 
-// minCardEditInterval is the floor between two edits of the same card.
-// Telegram allows roughly one edit per second per chat; without a floor a
-// chatty state machine turns into an edit storm (and 429 retries) that burns CPU
-// on TLS handshakes rather than on streaming.
-const minCardEditInterval = 1200 * time.Millisecond
+// telegramEditInterval is the floor between two edits of the same Telegram
+// message. Telegram flood control (HTTP 429 with retry_after of hours) is
+// what froze the cards live: the card text changes on every render (elapsed
+// clock, CPU, network rates), so the old 1.2s floor still meant an edit on
+// every 3s refresh tick, forever. 15s keeps the card live while staying an
+// order of magnitude under Telegram's per-message edit limits — and the
+// refresh loop only ever edits when the rendered text actually changed, so
+// a quiet session costs no edits at all. A session state change bypasses
+// the floor (see refreshCardState) so transitions still show promptly;
+// state changes are rare and cannot form an edit storm on their own.
+const telegramEditInterval = 15 * time.Second
+
+// editIntervalOrDefault is the card edit floor, with the test seam: tests
+// set editInterval to a short value instead of waiting out the production
+// 15s. A zero field means the production interval.
+func (b *Bot) editIntervalOrDefault() time.Duration {
+	if b.editInterval > 0 {
+		return b.editInterval
+	}
+	return telegramEditInterval
+}
 
 func (b *Bot) refreshCard(ref *cardRef, id engine.SessionID, text string, kb *tgbotapi.InlineKeyboardMarkup) {
+	b.refreshCardState(ref, id, text, kb, "")
+}
+
+// refreshCardState renders one card edit under the throttle rules: skipped
+// when the text is unchanged, deferred while inside the edit-interval
+// floor (unless the session state changed since the last render), and
+// dropped silently while the chat is in a Telegram 429 window.
+func (b *Bot) refreshCardState(ref *cardRef, id engine.SessionID, text string, kb *tgbotapi.InlineKeyboardMarkup, state string) {
 	b.mu.Lock()
 	if ref.text == text {
+		if state != "" {
+			ref.state = state
+		}
 		b.mu.Unlock()
 		return
 	}
-	if !ref.lastEdit.IsZero() && time.Since(ref.lastEdit) < minCardEditInterval {
+	stateChanged := state != "" && ref.state != "" && state != ref.state
+	if !stateChanged && !ref.lastEdit.IsZero() && time.Since(ref.lastEdit) < b.editIntervalOrDefault() {
 		// Leave ref.text stale so the next tick retries instead of dropping
 		// the update for good.
 		b.mu.Unlock()
@@ -384,6 +439,13 @@ func (b *Bot) refreshCard(ref *cardRef, id engine.SessionID, text string, kb *tg
 	}
 	b.mu.Unlock()
 	if err := b.api.Edit(ref.chat, ref.msg, text, kb); err != nil {
+		// Flood backoff (see floodgate.go): the gate already logged the
+		// block once. Drop the edit silently — no error count, no log
+		// line — and keep ref.text stale so the next tick retries after
+		// the window expires instead of hammering into the limit.
+		if errors.Is(err, errFloodBlocked) {
+			return
+		}
 		b.mu.Lock()
 		ref.errs++
 		errs := ref.errs
@@ -397,6 +459,9 @@ func (b *Bot) refreshCard(ref *cardRef, id engine.SessionID, text string, kb *tg
 	}
 	b.mu.Lock()
 	ref.text = text
+	if state != "" {
+		ref.state = state
+	}
 	ref.errs = 0
 	ref.lastEdit = time.Now()
 	b.mu.Unlock()
@@ -484,7 +549,14 @@ func (b *Bot) notifySession(id engine.SessionID, text string, final bool) {
 	b.mu.Unlock()
 	if final {
 		if ref != nil {
-			_ = b.api.Edit(ref.chat, ref.msg, text, sessionCardKB(engine.Status{ID: id, State: "error"}))
+			kb := sessionCardKB(engine.Status{ID: id, State: "error"})
+			if err := b.api.Edit(ref.chat, ref.msg, text, kb); err != nil {
+				if errors.Is(err, errFloodBlocked) {
+					// The final state must still render once the 429
+					// window expires — queue it instead of dropping it.
+					b.enqueuePendingDelivery(pendingDelivery{chat: ref.chat, msg: ref.msg, text: text, kb: kb})
+				}
+			}
 			return
 		}
 	}
@@ -493,7 +565,85 @@ func (b *Bot) notifySession(id engine.SessionID, text string, final bool) {
 	}
 	_, err := b.api.Send(chat, text, nil)
 	if err != nil {
+		if errors.Is(err, errFloodBlocked) {
+			// Flood backoff: deliver after the window instead of losing
+			// the notice (for EventEnded this message IS the final card).
+			b.enqueuePendingDelivery(pendingDelivery{chat: chat, text: text})
+			return
+		}
 		b.log.Warnf("notify session %s: %v", id, err)
+	}
+}
+
+// enqueuePendingDelivery defers a flood-blocked message until the chat's
+// 429 window expires. A newer delivery for the same message replaces the
+// queued one (only the latest final state matters). Delivery is retried
+// by a timer armed for the gate's remaining window; while blocked the
+// gate refuses locally, so the retry costs no Telegram traffic.
+func (b *Bot) enqueuePendingDelivery(d pendingDelivery) {
+	b.mu.Lock()
+	replaced := false
+	for i := range b.pendingDeliveries {
+		if b.pendingDeliveries[i].chat == d.chat && b.pendingDeliveries[i].msg == d.msg && d.msg != 0 {
+			b.pendingDeliveries[i] = d
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		b.pendingDeliveries = append(b.pendingDeliveries, d)
+	}
+	armed := b.pendingRetryArmed
+	b.pendingRetryArmed = true
+	b.mu.Unlock()
+	if !armed {
+		time.AfterFunc(b.pendingRetryDelay(d.chat), b.flushPendingDeliveries)
+	}
+}
+
+// pendingRetryDelay is how long to wait before retrying deferred
+// deliveries: the gate's remaining 429 window for the chat (plus a small
+// margin), capped so a multi-hour window still re-checks periodically.
+func (b *Bot) pendingRetryDelay(chat int64) time.Duration {
+	if b.floodRetryDelay > 0 {
+		return b.floodRetryDelay
+	}
+	delay := 15 * time.Second
+	if gate, ok := b.api.(*floodGate); ok {
+		if remaining := gate.remaining(chat); remaining > 0 {
+			delay = remaining + time.Second
+		}
+	}
+	if delay > time.Minute {
+		delay = time.Minute
+	}
+	return delay
+}
+
+// flushPendingDeliveries attempts every deferred delivery once. Ones the
+// gate still refuses are re-queued and the timer re-arms; other failures
+// are dropped with one log line (a deleted message must not retry forever).
+func (b *Bot) flushPendingDeliveries() {
+	b.mu.Lock()
+	pending := b.pendingDeliveries
+	b.pendingDeliveries = nil
+	b.pendingRetryArmed = false
+	b.mu.Unlock()
+	for _, d := range pending {
+		var err error
+		if d.msg != 0 {
+			err = b.api.Edit(d.chat, d.msg, d.text, d.kb)
+		} else {
+			_, err = b.api.Send(d.chat, d.text, d.kb)
+		}
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, errFloodBlocked) {
+			b.enqueuePendingDelivery(d)
+			continue
+		}
+		b.log.Warnf("[PIPELINE:bot] deferred delivery to chat %d dropped: %v", d.chat, err)
 	}
 }
 
@@ -569,7 +719,8 @@ func (b *Bot) RefreshLoop(ctx context.Context) { b.refreshLoop(ctx, 3*time.Secon
 // Broadcast sends a message to every admin chat (private chats share the user id).
 func (b *Bot) Broadcast(text string) {
 	for _, id := range b.cfg.AdminIDs() {
-		if _, err := b.api.Send(id, text, nil); err != nil {
+		if _, err := b.api.Send(id, text, nil); err != nil && !errors.Is(err, errFloodBlocked) {
+			// Flood backoff: the gate already logged the block once.
 			b.log.Warnf("broadcast to %d: %v", id, err)
 		}
 	}

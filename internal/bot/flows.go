@@ -1158,6 +1158,7 @@ func (b *Bot) bindCard(chatID int64, msgID int, s *engine.Session, st engine.Sta
 		chat:    chatID,
 		msg:     msgID,
 		text:    sessionCardText(st),
+		state:   st.State,
 		fixedAt: time.Now(),
 		view:    "card",
 		viewAt:  time.Now(),
@@ -1355,7 +1356,9 @@ func (b *Bot) sendHealth(chatID int64) {
 
 // sendText is a small helper.
 func (b *Bot) sendText(chatID int64, text string, kb *tgbotapi.InlineKeyboardMarkup) {
-	if _, err := b.api.Send(chatID, text, kb); err != nil {
+	if _, err := b.api.Send(chatID, text, kb); err != nil && !errors.Is(err, errFloodBlocked) {
+		// Flood backoff: the gate already logged the block once; a menu
+		// reply is stale by the time the window expires, so drop it.
 		b.log.Warnf("send message: %v", err)
 	}
 }
