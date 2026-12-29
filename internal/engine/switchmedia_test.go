@@ -517,6 +517,7 @@ func TestSwitchMediaFailureWithoutRollbackTarget(t *testing.T) {
 	// instead of pointing it at a URL nothing is playing.
 	s, rec := newSwitchSession(t, "https://example.com/good")
 	s.mediaPage = nil
+	s.switchRun = nil // no tab and no test seam standing in for it
 	if err := s.SwitchMedia("https://example.com/next"); err == nil {
 		t.Fatal("SwitchMedia with no tab = nil, want error")
 	}

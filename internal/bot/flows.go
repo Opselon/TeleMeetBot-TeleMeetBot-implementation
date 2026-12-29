@@ -247,9 +247,26 @@ func (b *Bot) handleMessage(m *tgbotapi.Message) {
 	if f == nil || f.step == stepNone {
 		if len(urls) > 0 {
 			if len(b.eng.Active()) > 0 {
-				// Live session active! Enqueue valid URLs directly in submission order
+				// Live session active! Enqueue valid URLs directly in
+				// submission order. Enqueueing starts the background
+				// download of the next-up item immediately (only that
+				// one); the current track keeps playing and progress
+				// shows on the session card.
 				s := b.eng.Active()[0]
-				added, err := s.Enqueue(urls...)
+				var queueURLs []string
+				playlists := 0
+				for _, u := range urls {
+					if engine.IsPlaylistURL(u) {
+						playlists++
+						continue
+					}
+					queueURLs = append(queueURLs, u)
+				}
+				if playlists > 0 && len(queueURLs) == 0 {
+					b.sendText(chatID, "⚠️ That is a <b>playlist link</b> — playlists cannot be downloaded in the background, so nothing was queued. Send a single video/track link instead; the current track keeps playing.", mainMenuKB())
+					return
+				}
+				added, err := s.Enqueue(queueURLs...)
 				if err != nil {
 					b.sendText(chatID, "❌ "+esc(err.Error()), mainMenuKB())
 					return
@@ -260,8 +277,16 @@ func (b *Bot) handleMessage(m *tgbotapi.Message) {
 					qRecs = append(qRecs, store.QueueItemRecord{ID: it.ID, URL: it.URL, Title: it.Title})
 				}
 				b.st.UpdateQueue(string(s.ID), qRecs, curIdx)
-				b.sendText(chatID, fmt.Sprintf("➕ Enqueued %d item(s) to session <code>%s</code> (Total in queue: %d)",
-					len(added), s.ID, len(items)), enqueuedKB(string(s.ID), added[0].ID))
+				st := s.Snapshot()
+				text := fmt.Sprintf("➕ Enqueued %d item(s) to session <code>%s</code> (Total in queue: %d)",
+					len(added), s.ID, len(items))
+				if playlists > 0 {
+					text += fmt.Sprintf("\n⚠️ %d playlist link(s) skipped — playlists cannot be downloaded in the background; send single video/track links.", playlists)
+				}
+				if line := pendingSwitchLine(st); line != "" {
+					text += "\n" + strings.TrimRight(line, "\n")
+				}
+				b.sendText(chatID, text, enqueuedKBFor(st, added[0].ID))
 				return
 			}
 			if len(urls) > 1 {
@@ -488,6 +513,14 @@ func (b *Bot) applyQueueAdd(chatID, userID int64, f *flow, text string) {
 		b.sendText(chatID, "❌ No media links found.\n\nSend one or more http(s) links, or /cancel.", playlistCancelKB())
 		return
 	}
+	// Playlist links have no single track to background-download: say
+	// so immediately instead of queueing a page that will never fetch.
+	for _, u := range urls {
+		if engine.IsPlaylistURL(u) {
+			b.sendText(chatID, "⚠️ That is a <b>playlist link</b> — playlists cannot be downloaded in the background, so nothing was queued. Send single video/track links instead; the current track keeps playing.", playlistCancelKB())
+			return
+		}
+	}
 	// Validate up front so a typo cannot half-fill the queue.
 	for _, u := range urls {
 		if _, err := b.classify(u); err != nil {
@@ -518,7 +551,11 @@ func (b *Bot) applyQueueAdd(chatID, userID int64, f *flow, text string) {
 		{tgbotapi.NewInlineKeyboardButtonData("📋 View queue", "act:"+string(s.ID)+":queue")},
 		{tgbotapi.NewInlineKeyboardButtonData("📱 Session controls", "ses:"+string(s.ID))},
 	}}
-	b.sendText(chatID, fmt.Sprintf("✅ %s %d item(s) — queue now has <b>%d</b> item(s).", esc(label), len(added), st.QueueLength), kb)
+	replyText := fmt.Sprintf("✅ %s %d item(s) — queue now has <b>%d</b> item(s).", esc(label), len(added), st.QueueLength)
+	if line := pendingSwitchLine(st); line != "" {
+		replyText += "\n" + strings.TrimRight(line, "\n")
+	}
+	b.sendText(chatID, replyText, kb)
 }
 
 // applyMediaSwitch hands a validated replacement link to the engine, which
@@ -536,7 +573,10 @@ func (b *Bot) applyMediaSwitch(chatID, userID int64, f *flow, text string) {
 
 // applyMediaSwitchTarget is the shared tail of the switch flow: it takes an
 // already classified target (a typed link or an ingested Telegram file) and
-// repoints the live session at it.
+// repoints the live session at it. A typed link downloads in the background
+// while the current track keeps playing and switches automatically when
+// ready (progress + Cancel on the card); an already-local Telegram file
+// switches immediately, as before.
 func (b *Bot) applyMediaSwitchTarget(chatID, userID int64, f *flow, target engine.MediaTarget) {
 	s := b.eng.Get(engine.SessionID(f.sessionID))
 	if s == nil {
@@ -550,20 +590,39 @@ func (b *Bot) applyMediaSwitchTarget(chatID, userID int64, f *flow, target engin
 		return
 	}
 	b.clearFlow(userID)
-	b.sendText(chatID, fmt.Sprintf("🔀 Switching to <code>%s</code>…\n\nThe share stays up; only the shared tab changes.", esc(truncate(target.URL, 120))), nil)
-	if err := s.SwitchMedia(target.URL); err != nil {
-		b.log.Warnf("switch media %s: %v", s.ID, err)
-		// The engine rolled back to the previous media and the meeting is
-		// intact: the message must say exactly that, in user terms, with the
-		// classified reason instead of the raw extractor/transport diagnostic.
-		reason := media.FriendlyUserMessage(err)
-		text := "🔴 <b>Switch failed</b>\n\n" + esc(reason) +
-			"\n\nThe session kept streaming the previous track; retry with 🔀 Switch media."
-		b.sendText(chatID, text, sessionCardKB(s.Snapshot()))
+	if engine.IsLocalMediaURL(target.URL) {
+		b.sendText(chatID, fmt.Sprintf("🔀 Switching to <code>%s</code>…\n\nThe share stays up; only the shared tab changes.", esc(truncate(target.URL, 120))), nil)
+		if err := s.SwitchMedia(target.URL); err != nil {
+			b.log.Warnf("switch media %s: %v", s.ID, err)
+			reason := media.FriendlyUserMessage(err)
+			text := "🔴 <b>Switch failed</b>\n\n" + esc(reason) +
+				"\n\nThe session kept streaming the previous track; retry with 🔀 Switch media."
+			b.sendText(chatID, text, sessionCardKB(s.Snapshot()))
+			return
+		}
+		st := s.Snapshot()
+		b.sendText(chatID, sessionCardText(st), sessionCardKB(st))
+		return
+	}
+	if err := s.StartBackgroundSwitch(target.URL); err != nil {
+		// Playlist / non-downloadable / unavailable: honest immediate
+		// message, no fake progress, current track keeps playing.
+		b.log.Warnf("background switch %s: %v", s.ID, err)
+		b.sendText(chatID, "🔴 <b>Switch failed</b>\n\n"+esc(err.Error())+"\n\nThe session kept streaming the previous track; retry with 🔀 Switch media.", sessionCardKB(s.Snapshot()))
 		return
 	}
 	st := s.Snapshot()
-	b.sendText(chatID, sessionCardText(st), sessionCardKB(st))
+	text := fmt.Sprintf("⬇️ <b>Downloading in the background:</b> <code>%s</code>\n\nThe current track keeps playing; the switch lands automatically when the download is ready. Progress is on the session card — send another link to supersede, or tap Cancel switch to stop it.", esc(truncate(target.URL, 120)))
+	if st.PendingSwitch.Phase == engine.PendingSwitching {
+		text = fmt.Sprintf("🔀 Switching to <code>%s</code>…\n\nThe share stays up; only the shared tab changes.", esc(truncate(target.URL, 120)))
+	}
+	if line := pendingSwitchLine(st); line != "" {
+		text += "\n" + strings.TrimRight(line, "\n")
+	}
+	msgID, err := b.api.Send(chatID, text, sessionCardKB(st))
+	if err == nil {
+		b.bindCard(chatID, msgID, s, st)
+	}
 }
 
 // startFlow begins the wizard. args optionally carries "/new <meet> [media]"
@@ -1041,6 +1100,17 @@ func (b *Bot) handleAction(chatID int64, msgID int, q *tgbotapi.CallbackQuery, d
 		}
 		return
 	}
+	if action == "cancelswitch" {
+		if s.CancelBackgroundSwitch() {
+			_ = b.api.AnswerCallback(q.ID, "background download cancelled; current track keeps playing")
+		} else {
+			_ = b.api.AnswerCallback(q.ID, "nothing to cancel")
+		}
+		st = s.Snapshot()
+		_ = b.api.Edit(chatID, msgID, sessionCardText(st), sessionCardKB(st))
+		b.bindCard(chatID, msgID, s, st)
+		return
+	}
 	if action == "switchurl" {
 		userID := q.From.ID
 		b.setFlow(userID, &flow{step: stepSwitchMedia, sessionID: string(id), meet: st.MeetURL, media: st.MediaURL})
@@ -1067,6 +1137,8 @@ func (b *Bot) handleAction(chatID int64, msgID int, q *tgbotapi.CallbackQuery, d
 		err = s.Next()
 		if err != nil {
 			toast = err.Error()
+		} else if ps := s.Snapshot().PendingSwitch; ps.Active && ps.SwitchWhenReady && ps.Phase == engine.PendingDownloading {
+			toast = "⬇️ downloading next track — will switch automatically"
 		} else {
 			toast = "⏭ Next track"
 		}
@@ -1100,6 +1172,11 @@ func (b *Bot) handleAction(chatID int64, msgID int, q *tgbotapi.CallbackQuery, d
 			}
 		default:
 			toast = err.Error()
+		}
+		if err == nil {
+			if ps := s.Snapshot().PendingSwitch; ps.Active && ps.SwitchWhenReady && ps.Phase == engine.PendingDownloading {
+				toast = "⬇️ downloading previous track — will switch automatically"
+			}
 		}
 		b.persistQueue(s)
 		items, curIdx := s.QueueSnapshot()
@@ -1504,6 +1581,10 @@ func (b *Bot) handleQueueCallback(chatID, userID int64, msgID int, q *tgbotapi.C
 		if jerr := s.JumpTo(idx); jerr != nil {
 			b.log.Warnf("[PIPELINE:queue] jump failed: %v", jerr)
 			_ = b.api.AnswerCallback(q.ID, "jump failed: "+truncate(jerr.Error(), 60))
+		} else if ps := s.Snapshot().PendingSwitch; ps.Active && ps.SwitchWhenReady && ps.Phase == engine.PendingDownloading {
+			// Switch now while the prefetch is still running: progress
+			// on the card, automatic switch when ready.
+			_ = b.api.AnswerCallback(q.ID, "⬇️ downloading — will switch automatically when ready")
 		} else {
 			_ = b.api.AnswerCallback(q.ID, fmt.Sprintf("playing item %d/%d", idx+1, len(items)))
 		}

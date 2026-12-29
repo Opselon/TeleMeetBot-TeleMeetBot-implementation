@@ -25,7 +25,6 @@ func (s *Session) MoveQueueItem(id string, delta int) error {
 		return errors.New("move delta must be -1 or 1")
 	}
 	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
 
 	pos := -1
 	for i, it := range s.queue {
@@ -35,13 +34,16 @@ func (s *Session) MoveQueueItem(id string, delta int) error {
 		}
 	}
 	if pos < 0 {
+		s.queueMu.Unlock()
 		return ErrQueueItemNotFound
 	}
 	target := pos + delta
 	if target < 0 {
+		s.queueMu.Unlock()
 		return errors.New("item is already first")
 	}
 	if target >= len(s.queue) {
+		s.queueMu.Unlock()
 		return errors.New("item is already last")
 	}
 	s.queue[pos], s.queue[target] = s.queue[target], s.queue[pos]
@@ -51,8 +53,10 @@ func (s *Session) MoveQueueItem(id string, delta int) error {
 	case target:
 		s.queueIdx = pos
 	}
+	s.queueMu.Unlock()
 	s.logger().Infof("[PIPELINE:queue] session %s: moved item %s to position %d", s.ID, id, target+1)
 	s.emit(EventState, "queue reordered")
+	s.ensurePrefetchNext()
 	return nil
 }
 
@@ -78,6 +82,7 @@ func (s *Session) ShuffleUpcoming() int {
 
 	s.logger().Infof("[PIPELINE:queue] session %s: shuffled %d upcoming items", s.ID, n)
 	s.emit(EventState, fmt.Sprintf("shuffled %d upcoming items", n))
+	s.ensurePrefetchNext()
 	return n
 }
 
@@ -107,6 +112,7 @@ func (s *Session) SortUpcoming() int {
 
 	s.logger().Infof("[PIPELINE:queue] session %s: sorted %d upcoming items by title", s.ID, n)
 	s.emit(EventState, fmt.Sprintf("sorted %d upcoming items", n))
+	s.ensurePrefetchNext()
 	return n
 }
 
@@ -170,6 +176,11 @@ func (s *Session) EnqueueNext(urls ...string) ([]QueueItem, error) {
 		go func() { _ = s.SwitchMedia(added[0].URL) }()
 	}
 	s.emit(EventState, fmt.Sprintf("queued %d items to play next", len(added)))
+	if !startPlayback {
+		// The new item is next-up now: it supersedes any previous
+		// prefetch and starts downloading immediately.
+		s.ensurePrefetchNext()
+	}
 	return added, nil
 }
 
@@ -263,5 +274,6 @@ func (s *Session) ReplaceUpcoming(urls []string) (int, error) {
 	}
 	s.logger().Infof("[PIPELINE:queue] session %s: replaced upcoming items with %d new items", s.ID, len(targets))
 	s.emit(EventState, fmt.Sprintf("loaded %d items into the queue", len(targets)))
+	s.ensurePrefetchNext()
 	return len(targets), nil
 }

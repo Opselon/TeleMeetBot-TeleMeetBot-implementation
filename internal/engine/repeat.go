@@ -170,17 +170,15 @@ func (s *Session) advanceShuffled() error {
 		s.queueMu.Unlock()
 		return ErrQueueEnd
 	}
-	s.queueIdx = idx
 	target := s.queue[idx]
-	curIdx := s.queueIdx
+	curIdx := idx
 	total := len(s.queue)
 	s.queueMu.Unlock()
 
 	s.logger().Infof("[PIPELINE:queue] session %s: shuffle advanced to item %d/%d (%s)", s.ID, curIdx+1, total, target.Title)
-	if err := s.SwitchMedia(target.URL); err != nil {
+	if _, err := s.switchToQueueItem(target); err != nil {
 		return fmt.Errorf("shuffle advance to item %d: %w", curIdx+1, err)
 	}
-	s.promoteQueueLease(target.URL)
 	s.emit(EventState, fmt.Sprintf("shuffle playing item %d/%d", curIdx+1, total))
 	return nil
 }

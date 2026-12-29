@@ -466,6 +466,12 @@ func youtubeExtractorArgs(caps *ytdlpClientCapabilities) (pairs []string, droppe
 // that run must use; the empty string means a direct connection (no --proxy
 // flag at all).
 func (m *Manager) ytdlpArgs(u, id, quality, subLang, proxy string) []string {
+	return m.ytdlpArgsMax(u, id, quality, subLang, proxy, m.opts.MaxBytes)
+}
+
+// ytdlpArgsMax is ytdlpArgs with an explicit --max-filesize ceiling (the
+// per-request override).
+func (m *Manager) ytdlpArgsMax(u, id, quality, subLang, proxy string, maxBytes int64) []string {
 	args := []string{
 		"--no-playlist", // one item, never a playlist avalanche
 		"--no-warnings",
@@ -545,12 +551,12 @@ func (m *Manager) ytdlpArgs(u, id, quality, subLang, proxy string) []string {
 			"--sub-format", "vtt/srt/best",
 		)
 	}
-	if m.opts.MaxBytes > 0 {
+	if maxBytes > 0 {
 		// Abort an oversized download while it runs. Never use --match-filter
 		// here: a DASH-merged selection has no exact `filesize` (only
 		// filesize_approx), so the filter rejected every format and yt-dlp
 		// exited 0 having written nothing.
-		args = append(args, "--max-filesize", fmt.Sprintf("%d", m.opts.MaxBytes))
+		args = append(args, "--max-filesize", fmt.Sprintf("%d", maxBytes))
 	}
 	args = append(args,
 		// Report what was actually selected. With --no-simulate, --print
@@ -587,6 +593,12 @@ func (m *Manager) ensureYTDLPClientCaps(ctx context.Context, bin string) {
 // (built from a server-generated id, never user text) and the validated URL.
 // There is no shell anywhere in the chain, so no command injection surface.
 func (m *Manager) fetchYTDLP(ctx context.Context, u, id, quality, subLang string) (*ytdlpResult, error) {
+	return m.fetchYTDLPMax(ctx, u, id, quality, subLang, m.opts.MaxBytes)
+}
+
+// fetchYTDLPMax is fetchYTDLP with an explicit size ceiling (the
+// per-request override), threaded to --max-filesize and verification.
+func (m *Manager) fetchYTDLPMax(ctx context.Context, u, id, quality, subLang string, maxBytes int64) (*ytdlpResult, error) {
 	bin, ok := m.YTDLP()
 	if !ok {
 		return nil, &ErrMissingTool{
@@ -654,7 +666,7 @@ func (m *Manager) fetchYTDLP(ctx context.Context, u, id, quality, subLang string
 	var stderr []byte
 	var attempted []string
 	for ri, proxy := range routes {
-		args := m.ytdlpArgs(u, id, quality, subLang, proxy)
+		args := m.ytdlpArgsMax(u, id, quality, subLang, proxy, maxBytes)
 		label := egressLabel(proxy)
 		attempted = append(attempted, label)
 		for attempt := 0; attempt <= maxExecRetries; attempt++ {
@@ -676,7 +688,7 @@ func (m *Manager) fetchYTDLP(ctx context.Context, u, id, quality, subLang string
 			}
 			stdout, runStderr, rerr := m.runYTDLP(ctx, bin, args, onProgress)
 			if rerr == nil {
-				res, rerr = m.collectYTDLP(ctx, id, stdout, runStderr)
+				res, rerr = m.collectYTDLPMax(ctx, id, stdout, runStderr, maxBytes)
 				if rerr == nil {
 					if ri > 0 {
 						m.log.Infof("[PIPELINE:download] %s: downloaded via fallback egress %s (direct and %d earlier route(s) were rejected)", id, label, ri)
@@ -775,6 +787,11 @@ func (m *Manager) FFmpegOK() bool {
 // collectYTDLP finds the file yt-dlp wrote (its name carries the real
 // extension), verifies it, and optionally transcodes.
 func (m *Manager) collectYTDLP(ctx context.Context, id string, stdout, stderr []byte) (*ytdlpResult, error) {
+	return m.collectYTDLPMax(ctx, id, stdout, stderr, m.opts.MaxBytes)
+}
+
+// collectYTDLPMax is collectYTDLP with an explicit size ceiling.
+func (m *Manager) collectYTDLPMax(ctx context.Context, id string, stdout, stderr []byte, maxBytes int64) (*ytdlpResult, error) {
 	path, err := m.findYTDLPFile(id, stdout)
 	if err != nil {
 		m.log.Warnf("[PIPELINE:download] %s: could not locate yt-dlp output: %v (stderr: %s)",
@@ -792,7 +809,7 @@ func (m *Manager) collectYTDLP(ctx context.Context, id string, stdout, stderr []
 		_ = os.Remove(path)
 		return nil, errors.New("yt-dlp produced an empty file")
 	}
-	if m.opts.MaxBytes > 0 && st.Size() > m.opts.MaxBytes {
+	if maxBytes > 0 && st.Size() > maxBytes {
 		_ = os.Remove(path)
 		return nil, fmt.Errorf("%w: yt-dlp wrote %s", errSizeLimit, humanBytes(st.Size()))
 	}

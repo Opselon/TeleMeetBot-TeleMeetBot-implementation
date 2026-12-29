@@ -199,6 +199,16 @@ func NewManager(opts Options, log Logger) (*Manager, error) {
 // Opts returns a copy of the options.
 func (m *Manager) Opts() Options { return m.opts }
 
+// FreeBytes reports the free bytes on the download filesystem. ok=false
+// means the lookup failed and the caller must treat free space as
+// unknown, never as zero.
+func (m *Manager) FreeBytes() (int64, bool) {
+	if m == nil || m.diskFree == nil {
+		return 0, false
+	}
+	return m.diskFree(m.opts.Dir)
+}
+
 // dialGate is the SSRF verdict for the HTTP client's DialContext: it
 // inspects the address the transport is about to connect to and refuses
 // every blocked range (loopback, link-local, private, cloud metadata,

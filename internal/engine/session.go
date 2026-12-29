@@ -277,6 +277,21 @@ type Session struct {
 	observedQ observedQuality
 	// downloadProg tracks mid-fetch metrics for Download & Stream mode.
 	downloadProg DownloadProgress
+	// pending is the ONE background download slot: either the prefetched
+	// next-up queue item or an explicit background switch target. The
+	// invariant is current + one pending, never more: starting a new
+	// pending download supersedes (cancels + cleans) the previous one
+	// before its own fetch begins. Guarded by pendingMu; see prefetch.go.
+	pendingMu       sync.Mutex
+	pending         *pendingState
+	pendingReqGen   uint64
+	pendingWaiters  int
+	pendingSuppress string
+	// bgDownloadRun / bgFreeBytes are test seams for the background
+	// download path (nil in production: the real media manager and the
+	// real disk lookup run).
+	bgDownloadRun func(ctx context.Context, target MediaTarget, dlID string, maxBytes int64, progress func(mediateam.Progress)) (*downloadResult, error)
+	bgFreeBytes   func() (int64, bool)
 	// pv is the recorded playback-phase observation (see phase.go): the
 	// honest answer to "what is happening to the media right now?", written
 	// at each transition and read by every status surface. Guarded by mu.
@@ -370,6 +385,10 @@ type Status struct {
 	LocalFile localFileStatus
 	// DownloadProgress reports real-time metrics while media is being fetched.
 	DownloadProgress DownloadProgress
+	// PendingSwitch is the background download slot: the prefetched
+	// next-up item or an explicit switch target being fetched while the
+	// current media keeps playing. Inactive when nothing is pending.
+	PendingSwitch PendingSwitch
 	// Stages is the [1/6]..[6/6] pipeline timeline (nil before the first step).
 	Stages []StageTiming
 	// Queue fields
@@ -515,6 +534,7 @@ func (s *Session) Snapshot() Status {
 		st.PlaybackMethod = PlaybackMethodDownload
 	}
 	s.queueMu.RUnlock()
+	st.PendingSwitch = s.pendingSnapshot()
 	st.Stages = s.StageTimings()
 	st.HasNext = st.QueueIndex >= 0 && st.QueueIndex+1 < st.QueueLength
 	st.HasPrevious = st.QueueIndex > 0
@@ -569,6 +589,7 @@ func (s *Session) Stop() {
 		// leave behind, then cancel the lifespan. The sweep is
 		// best-effort and never blocks the cancellation itself.
 		s.stopOwnedDownload()
+		s.cancelPendingForStop()
 		s.cancelLifespan()
 		// Guarantee the termination signal no matter who called Stop.
 		// cleanup() — the deferred release in run() — is what normally
@@ -1280,6 +1301,9 @@ func (s *Session) run() {
 		s.setDetail("[6/6] Sharing, media start retry: " + playErr.Error())
 	} else {
 		s.setDetail("[6/6] Streaming live")
+		// Current track is playing: start downloading the next-up item
+		// in the background right away.
+		s.ensurePrefetchNext()
 		// Playback is verified. Keep "downloaded"/"browser" as recorded by
 		// the download stage (or by the browser-mode entry above); a phase
 		// that says "failed" here would contradict a healthy stream.
@@ -1374,6 +1398,7 @@ func (s *Session) cleanup() {
 	}
 	closePage(media)
 	closePage(meet)
+	s.cancelPendingAndWait()
 	s.releaseLocalMedia("session stop or close")
 	s.cleanupQueue()
 	s.mu.Lock()
@@ -3084,6 +3109,13 @@ func (s *Session) SetPlaybackMode(mode mediateam.Mode) error {
 	s.mu.Unlock()
 	if norm == mediateam.ModeBrowser && oldMode != mediateam.ModeBrowser {
 		s.releaseLocalMedia("playback mode set to browser")
+	}
+	if norm != mediateam.ModeDownload {
+		// A pending background download must not land after the user
+		// left Download mode.
+		s.CancelBackgroundSwitch()
+	} else {
+		s.ensurePrefetchNext()
 	}
 	return nil
 }

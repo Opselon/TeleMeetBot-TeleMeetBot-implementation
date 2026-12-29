@@ -257,6 +257,13 @@ func (s *Session) runDownload(ctx context.Context, mgr *mediateam.Manager, targe
 
 // runDownloadWithID performs the fetch with a caller-chosen id stem.
 func (s *Session) runDownloadWithID(ctx context.Context, mgr *mediateam.Manager, target MediaTarget, id string) (*downloadResult, error) {
+	return s.runDownloadWithIDMax(ctx, mgr, target, id, 0)
+}
+
+// runDownloadWithIDMax is runDownloadWithID with a per-request size ceiling
+// (maxBytes > 0 overrides the manager default; the background-switch path
+// passes its disk-derived budget).
+func (s *Session) runDownloadWithIDMax(ctx context.Context, mgr *mediateam.Manager, target MediaTarget, id string, maxBytes int64) (*downloadResult, error) {
 	if strings.TrimSpace(id) == "" {
 		id = s.downloadID()
 	}
@@ -265,11 +272,12 @@ func (s *Session) runDownloadWithID(ctx context.Context, mgr *mediateam.Manager,
 	// classified by the caller; the quality policy and caption language
 	// steer extraction.
 	res, err := mgr.Download(ctx, mediateam.DownloadRequest{
-		URL:     target.URL,
-		Kind:    string(target.Kind),
-		ID:      id,
-		Quality: s.QualityPolicy(),
-		SubLang: s.captionLangForDownload(),
+		URL:      target.URL,
+		Kind:     string(target.Kind),
+		ID:       id,
+		Quality:  s.QualityPolicy(),
+		SubLang:  s.captionLangForDownload(),
+		MaxBytes: maxBytes,
 	})
 	if err != nil {
 		// A download failure the media manager classified as egress-shaped is
