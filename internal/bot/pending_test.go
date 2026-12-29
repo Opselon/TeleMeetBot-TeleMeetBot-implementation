@@ -216,6 +216,8 @@ func TestQueueControlsPrevNextBoundary(t *testing.T) {
 // preserves the current playing index and frees resources.
 func TestQueueRemoveAndClearUpcoming(t *testing.T) {
 	s := &engine.Session{ID: "s-rm"}
+	s.SetMediaPageForTesting(&rod.Page{})
+	s.SetSwitchRunForTesting(func(target engine.MediaTarget, stale func() bool) error { return nil })
 	s.InitQueue("https://example.com/t1.mp4", []string{
 		"https://example.com/t2.mp4",
 		"https://example.com/t3.mp4",

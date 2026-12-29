@@ -331,6 +331,9 @@ func sessionCardText(st engine.Status) string {
 			}
 		}
 	}
+	if line := pendingSwitchLine(st); line != "" {
+		sb.WriteString(line)
+	}
 	if st.FallbackReason != "" {
 		sb.WriteString(fmt.Sprintf("ℹ️ <i>%s</i>\n", esc(st.FallbackReason)))
 	}
@@ -419,12 +422,77 @@ func sessionCardKB(st engine.Status) *tgbotapi.InlineKeyboardMarkup {
 			tgbotapi.NewInlineKeyboardButtonData("⬅️ Dashboard", cbHome),
 		},
 	}
+	if st.PendingSwitch.Active && st.PendingSwitch.Phase != engine.PendingSwitching {
+		label := "✖️ Cancel download"
+		if st.PendingSwitch.SwitchWhenReady {
+			label = "✖️ Cancel switch"
+		}
+		rows = append([][]tgbotapi.InlineKeyboardButton{
+			{tgbotapi.NewInlineKeyboardButtonData(label, "act:"+id+":cancelswitch")},
+		}, rows...)
+	}
 	if engine.IsTerminalState(st.State) {
 		rows = [][]tgbotapi.InlineKeyboardButton{
 			{tgbotapi.NewInlineKeyboardButtonData("⬅️ Dashboard", cbHome)},
 		}
 	}
 	return &tgbotapi.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+// pendingSwitchLine renders the background-download slot on the session
+// card: progress while the next track downloads behind the current one,
+// ready/switching/failed states, always honest about unknown totals.
+// It is static text (no spinner frames) so an unchanged progress value
+// renders identically and the flood-throttled refresh sends no edit.
+func pendingSwitchLine(st engine.Status) string {
+	p := st.PendingSwitch
+	if !p.Active {
+		return ""
+	}
+	title := p.Title
+	if title == "" {
+		title = truncate(p.URL, 50)
+	}
+	switch p.Phase {
+	case engine.PendingDownloading:
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("⬇️ <b>Next downloading:</b> <code>%s</code>", esc(truncate(title, 50))))
+		if p.Total > 0 {
+			pct := p.Percent
+			if pct < 0 {
+				pct = 0
+			}
+			sb.WriteString(fmt.Sprintf(" — <b>%d%%</b> · %s / %s", pct, humanSize(p.Bytes), humanSize(p.Total)))
+		} else if p.Bytes > 0 {
+			sb.WriteString(fmt.Sprintf(" — %s downloaded", humanSize(p.Bytes)))
+		}
+		if p.Speed > 0 {
+			sb.WriteString(fmt.Sprintf(" · %s/s", humanSize(p.Speed)))
+		}
+		if p.ETASeconds > 0 {
+			sb.WriteString(fmt.Sprintf(" · ETA %s", formatETA(p.ETASeconds)))
+		}
+		if p.SwitchWhenReady {
+			sb.WriteString(" · switches automatically when ready")
+		}
+		sb.WriteString("\n")
+		return sb.String()
+	case engine.PendingReady:
+		return fmt.Sprintf("✅ <b>Next ready:</b> <code>%s</code> (%s) — Switch now is instant\n", esc(truncate(title, 50)), humanSize(p.Bytes))
+	case engine.PendingSwitching:
+		return fmt.Sprintf("🔀 <b>Switching to:</b> <code>%s</code>…\n", esc(truncate(title, 50)))
+	case engine.PendingFailed:
+		return fmt.Sprintf("🔴 <b>Background download failed:</b> %s — current track keeps playing\n", esc(truncate(p.Error, 220)))
+	}
+	return ""
+}
+
+// humanSize renders a byte count in MiB/GiB for card lines.
+func humanSize(n int64) string {
+	if n >= 1024*1024*1024 {
+		return fmt.Sprintf("%.2f GiB", float64(n)/(1024*1024*1024))
+	}
+	return fmt.Sprintf("%.1f MiB", float64(n)/(1024*1024))
 }
 
 // sessionsText lists active sessions (or says there are none).
@@ -700,6 +768,22 @@ func confirmKB(userAudioLang, userMediaMode, userQuality string, hasGoogleAccoun
 			tgbotapi.NewInlineKeyboardButtonData("✖️ Cancel", cbCancel),
 		},
 	}}
+}
+
+// enqueuedKBFor is enqueuedKB plus a Cancel button while a background
+// download is pending, so the user can stop it from the enqueue reply.
+func enqueuedKBFor(st engine.Status, itemID string) *tgbotapi.InlineKeyboardMarkup {
+	kb := enqueuedKB(string(st.ID), itemID)
+	if st.PendingSwitch.Active && st.PendingSwitch.Phase != engine.PendingSwitching {
+		label := "✖️ Cancel download"
+		if st.PendingSwitch.SwitchWhenReady {
+			label = "✖️ Cancel switch"
+		}
+		kb.InlineKeyboard = append(kb.InlineKeyboard, []tgbotapi.InlineKeyboardButton{
+			tgbotapi.NewInlineKeyboardButtonData(label, "act:"+string(st.ID)+":cancelswitch"),
+		})
+	}
+	return kb
 }
 
 // enqueuedKB is shown right after adding items to an active session's queue.

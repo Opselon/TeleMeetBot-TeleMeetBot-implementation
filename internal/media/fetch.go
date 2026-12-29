@@ -34,6 +34,13 @@ const maxRedirects = 5
 // when the server reports it; otherwise the running count enforces the limit
 // mid-stream.
 func (m *Manager) fetchDirect(ctx context.Context, u *url.URL, id string) (*directResult, error) {
+	return m.fetchDirectMax(ctx, u, id, m.opts.MaxBytes)
+}
+
+// fetchDirectMax is fetchDirect with an explicit size ceiling (the
+// per-request override; maxBytes <= 0 means unlimited, matching the
+// manager-default semantics).
+func (m *Manager) fetchDirectMax(ctx context.Context, u *url.URL, id string, maxBytes int64) (*directResult, error) {
 	// The whole fetch — headers and body — runs under the download
 	// deadline. This used to be opts.HTTPTimeout (30s), which as a
 	// Client.Timeout covers the *entire response body*: any direct download
@@ -70,10 +77,10 @@ func (m *Manager) fetchDirect(ctx context.Context, u *url.URL, id string) (*dire
 	if !AllowedContentType(ct) {
 		return nil, fmt.Errorf("unsupported content type %q", firstLine(ct))
 	}
-	if m.opts.MaxBytes > 0 {
-		if resp.ContentLength > m.opts.MaxBytes {
+	if maxBytes > 0 {
+		if resp.ContentLength > maxBytes {
 			return nil, fmt.Errorf("%w: server reports %s, limit is %s",
-				errSizeLimit, humanBytes(resp.ContentLength), humanBytes(m.opts.MaxBytes))
+				errSizeLimit, humanBytes(resp.ContentLength), humanBytes(maxBytes))
 		}
 		if resp.ContentLength < 0 {
 			m.log.Warnf("[PIPELINE:download] %s: unknown length, enforcing limit mid-stream", id)
@@ -92,7 +99,7 @@ func (m *Manager) fetchDirect(ctx context.Context, u *url.URL, id string) (*dire
 		}
 	}()
 
-	n, err := m.copyLimitedProgress(ctx, resp.Body, tmp, m.opts.MaxBytes, func(read, speed int64) {
+	n, err := m.copyLimitedProgress(ctx, resp.Body, tmp, maxBytes, func(read, speed int64) {
 		m.reportProgress(Progress{
 			URL: u.String(), ID: id, Bytes: read, Total: resp.ContentLength, Speed: speed,
 			Stage: StageDownload, Kind: "http",

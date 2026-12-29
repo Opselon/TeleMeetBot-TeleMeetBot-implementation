@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -511,6 +512,12 @@ func (b *Bot) handleEvent(ev engine.Event) {
 		if s := b.eng.Get(ev.Session); s != nil {
 			acts := s.Snapshot()
 			b.st.Update(string(acts.ID), acts.State, "")
+			if strings.Contains(ev.Text, "media switched") {
+				// A deferred background switch just landed and moved
+				// the queue cursor; persist it now (the tap that armed
+				// it persisted the pre-switch cursor).
+				b.persistQueue(s)
+			}
 		}
 	default:
 		// progress events are rendered by the refresh loop

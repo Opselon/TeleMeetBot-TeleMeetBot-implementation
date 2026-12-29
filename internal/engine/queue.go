@@ -215,106 +215,104 @@ func (s *Session) Enqueue(urls ...string) ([]QueueItem, error) {
 	}
 
 	s.emit(EventState, fmt.Sprintf("enqueued %d items", len(added)))
+	if !startPlayback {
+		// Background-download the next-up item immediately (only that
+		// one, however many were just queued behind it).
+		s.ensurePrefetchNext()
+	}
 	return added, nil
 }
 
-// Next advances to the next item in the queue.
+// Next advances to the next item in the queue. When the next item's
+// background download is ready the switch is instant; when it is still
+// downloading Next arms it to switch automatically on completion and
+// returns nil (progress shows on the card) instead of starting a
+// download at tap time or blocking the caller.
 func (s *Session) Next() error {
-	s.queueMu.Lock()
+	s.queueMu.RLock()
 	if len(s.queue) == 0 {
-		s.queueMu.Unlock()
+		s.queueMu.RUnlock()
 		return ErrQueueEmpty
 	}
 	if s.queueIdx+1 >= len(s.queue) {
-		s.queueMu.Unlock()
+		s.queueMu.RUnlock()
 		return ErrQueueEnd
 	}
-	s.queueIdx++
-	target := s.queue[s.queueIdx]
-	curIdx := s.queueIdx
+	target := s.queue[s.queueIdx+1]
+	curIdx := s.queueIdx + 1
 	total := len(s.queue)
-	s.applyItemQualityLocked(target)
-	s.applyItemCaptionLocked(target)
-	s.queueMu.Unlock()
+	s.queueMu.RUnlock()
 
 	s.logger().Infof("[PIPELINE:queue] session %s: advancing to next item %d/%d (%s)", s.ID, curIdx+1, total, target.Title)
-
-	var lastErr error
-	for attempt := 1; attempt <= 2; attempt++ {
-		err := s.SwitchMedia(target.URL)
-		if err == nil {
-			s.promoteQueueLease(target.URL)
-			s.emit(EventState, fmt.Sprintf("playing item %d/%d", curIdx+1, total))
-			return nil
-		}
-		lastErr = err
-		s.logger().Warnf("[PIPELINE:queue] session %s: play attempt %d for %q failed: %v", s.ID, attempt, target.URL, err)
-		time.Sleep(500 * time.Millisecond)
+	deferred, err := s.switchToQueueItem(target)
+	if err != nil {
+		s.emit(EventError, fmt.Sprintf("Failed to play queue item %d (%s): %v", curIdx+1, target.Title, err))
+		return fmt.Errorf("play queue item %d: %w", curIdx+1, err)
 	}
-
-	s.emit(EventError, fmt.Sprintf("Failed to play queue item %d (%s): %v", curIdx+1, target.Title, lastErr))
-	return fmt.Errorf("play queue item %d: %w", curIdx+1, lastErr)
+	if deferred {
+		s.emit(EventState, fmt.Sprintf("downloading item %d/%d in the background; will switch automatically", curIdx+1, total))
+		return nil
+	}
+	s.emit(EventState, fmt.Sprintf("playing item %d/%d", curIdx+1, total))
+	return nil
 }
 
 // Previous advances to the previous item in the queue.
 func (s *Session) Previous() error {
-	s.queueMu.Lock()
+	s.queueMu.RLock()
 	if len(s.queue) == 0 {
-		s.queueMu.Unlock()
+		s.queueMu.RUnlock()
 		return ErrQueueEmpty
 	}
 	if s.queueIdx <= 0 {
-		s.queueMu.Unlock()
+		s.queueMu.RUnlock()
 		return ErrQueueStart
 	}
-	s.queueIdx--
-	target := s.queue[s.queueIdx]
-	curIdx := s.queueIdx
+	target := s.queue[s.queueIdx-1]
+	curIdx := s.queueIdx - 1
 	total := len(s.queue)
-	s.applyItemQualityLocked(target)
-	s.applyItemCaptionLocked(target)
-	s.queueMu.Unlock()
+	s.queueMu.RUnlock()
 
 	s.logger().Infof("[PIPELINE:queue] session %s: returning to previous item %d/%d (%s)", s.ID, curIdx+1, total, target.Title)
-
-	var lastErr error
-	for attempt := 1; attempt <= 2; attempt++ {
-		err := s.SwitchMedia(target.URL)
-		if err == nil {
-			s.promoteQueueLease(target.URL)
-			s.emit(EventState, fmt.Sprintf("playing item %d/%d", curIdx+1, total))
-			return nil
-		}
-		lastErr = err
-		s.logger().Warnf("[PIPELINE:queue] session %s: play attempt %d for %q failed: %v", s.ID, attempt, target.URL, err)
-		time.Sleep(500 * time.Millisecond)
+	deferred, err := s.switchToQueueItem(target)
+	if err != nil {
+		s.emit(EventError, fmt.Sprintf("Failed to return to queue item %d (%s): %v", curIdx+1, target.Title, err))
+		return fmt.Errorf("play queue item %d: %w", curIdx+1, err)
 	}
-
-	s.emit(EventError, fmt.Sprintf("Failed to return to queue item %d (%s): %v", curIdx+1, target.Title, lastErr))
-	return fmt.Errorf("play queue item %d: %w", curIdx+1, lastErr)
+	if deferred {
+		s.emit(EventState, fmt.Sprintf("downloading item %d/%d in the background; will switch automatically", curIdx+1, total))
+		return nil
+	}
+	s.emit(EventState, fmt.Sprintf("playing item %d/%d", curIdx+1, total))
+	return nil
 }
 
 // JumpTo switches playback to the specified 0-based index in the queue.
+// Switch now semantics: instant when the item's background download is
+// ready; otherwise the download (already running for the next-up item,
+// started now for any other) is armed to switch automatically when
+// ready, with progress on the card.
 func (s *Session) JumpTo(idx int) error {
-	s.queueMu.Lock()
+	s.queueMu.RLock()
 	if idx < 0 || idx >= len(s.queue) {
-		s.queueMu.Unlock()
-		return fmt.Errorf("queue index %d out of bounds (0..%d)", idx, len(s.queue)-1)
+		n := len(s.queue)
+		s.queueMu.RUnlock()
+		return fmt.Errorf("queue index %d out of bounds (0..%d)", idx, n-1)
 	}
-	s.queueIdx = idx
 	target := s.queue[idx]
-	curIdx := s.queueIdx
 	total := len(s.queue)
-	s.applyItemQualityLocked(target)
-	s.applyItemCaptionLocked(target)
-	s.queueMu.Unlock()
+	s.queueMu.RUnlock()
 
-	s.logger().Infof("[PIPELINE:queue] session %s: jumping to item %d/%d (%s)", s.ID, curIdx+1, total, target.Title)
-	if err := s.SwitchMedia(target.URL); err != nil {
-		return fmt.Errorf("jump to item %d: %w", curIdx+1, err)
+	s.logger().Infof("[PIPELINE:queue] session %s: jumping to item %d/%d (%s)", s.ID, idx+1, total, target.Title)
+	deferred, err := s.switchToQueueItem(target)
+	if err != nil {
+		return fmt.Errorf("jump to item %d: %w", idx+1, err)
 	}
-	s.promoteQueueLease(target.URL)
-	s.emit(EventState, fmt.Sprintf("jumped to item %d/%d", curIdx+1, total))
+	if deferred {
+		s.emit(EventState, fmt.Sprintf("downloading item %d/%d in the background; will switch automatically", idx+1, total))
+		return nil
+	}
+	s.emit(EventState, fmt.Sprintf("jumped to item %d/%d", idx+1, total))
 	return nil
 }
 
@@ -356,14 +354,15 @@ func (s *Session) RemoveQueueItem(id string) error {
 	// If the current playing item was removed, advance to the new current item
 	if isCurrent && curIdx >= 0 && curIdx < len(s.queue) {
 		s.queueMu.RLock()
-		nextURL := s.queue[curIdx].URL
+		nextItem := s.queue[curIdx]
 		s.queueMu.RUnlock()
 		go func() {
-			_ = s.SwitchMedia(nextURL)
+			_, _ = s.switchToQueueItem(nextItem)
 		}()
 	}
 
 	s.emit(EventState, "queue item removed")
+	s.ensurePrefetchNext()
 	return nil
 }
 
@@ -393,6 +392,7 @@ func (s *Session) ClearUpcoming() error {
 
 	s.logger().Infof("[PIPELINE:queue] session %s: cleared %d upcoming queue items", s.ID, len(upcoming))
 	s.emit(EventState, "upcoming queue cleared")
+	s.ensurePrefetchNext()
 	return nil
 }
 
@@ -428,6 +428,7 @@ func (s *Session) ClearAllExceptCurrent() error {
 
 	s.logger().Infof("[PIPELINE:queue] session %s: cleared %d items (kept active track)", s.ID, len(removed))
 	s.emit(EventState, "playlist cleared (kept active track)")
+	s.ensurePrefetchNext()
 	return nil
 }
 
@@ -445,6 +446,7 @@ func (s *Session) ClearEverything() error {
 
 	s.logger().Infof("[PIPELINE:queue] session %s: completely cleared %d queue items", s.ID, len(items))
 	s.emit(EventState, "playlist completely cleared")
+	s.ensurePrefetchNext()
 	return nil
 }
 

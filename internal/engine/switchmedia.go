@@ -56,9 +56,30 @@ func (s *Session) SwitchMedia(newURL string) error {
 	return s.runSwitch(target, stale)
 }
 
+// switchWithPreDownloaded performs a switch whose media was already fetched
+// by the background-download slot: the pre-downloaded result is adopted
+// as-is (no second download), and the previous local file is freed after
+// the switch lands, exactly as in the synchronous download-in-switch path.
+func (s *Session) switchWithPreDownloaded(target MediaTarget, pre *downloadResult) error {
+	gen := s.switchGen.Add(1)
+	s.switchMu.Lock()
+	defer s.switchMu.Unlock()
+	stale := func() bool { return s.switchGen.Load() != gen }
+	if stale() {
+		return errSwitchSuperseded
+	}
+	return s.runSwitchPre(target, stale, pre)
+}
+
 // runSwitch performs one switch. The caller must hold switchMu and have already
 // claimed gen as the newest generation.
 func (s *Session) runSwitch(target MediaTarget, stale func() bool) error {
+	return s.runSwitchPre(target, stale, nil)
+}
+
+// runSwitchPre is runSwitch with an optional pre-downloaded result to adopt
+// instead of downloading inside the switch.
+func (s *Session) runSwitchPre(target MediaTarget, stale func() bool, pre *downloadResult) error {
 	log := s.logger()
 
 	s.mu.Lock()
@@ -69,9 +90,10 @@ func (s *Session) runSwitch(target MediaTarget, stale func() bool) error {
 	if s.ctx != nil && s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	if s.mediaTab() == nil {
+	if s.mediaTab() == nil && s.switchRun == nil {
 		// No tab means the session never finished opening media; there is
-		// nothing to repoint, so the URL fields stay truthful.
+		// nothing to repoint, so the URL fields stay truthful. (switchRun
+		// is the test seam standing in for the tab.)
 		return errors.New("media page is not available")
 	}
 
@@ -91,13 +113,13 @@ func (s *Session) runSwitch(target MediaTarget, stale func() bool) error {
 	s.setState(StateJoining, "switching media")
 	// When the switch will download first, say so: the card should read
 	// "downloading" while the fetch runs, not "switching" alone.
-	if s.playMode == mediateam.ModeDownload && mediateam.IsDownloadable(string(target.Kind)) {
+	if pre == nil && s.playMode == mediateam.ModeDownload && mediateam.IsDownloadable(string(target.Kind)) {
 		if mgr := s.mediaManager(); mgr != nil && mgr.Enabled() {
 			s.setPhase(PhaseDownloading, "Downloading the new track…", "switch: download mode")
 		}
 	}
 
-	err := s.applySwitch(target, stale)
+	err := s.applySwitchPre(target, stale, pre)
 	if stale() || errors.Is(err, errSwitchSuperseded) {
 		// A newer switch owns the tab and the URL fields from here on. Leave its
 		// work intact: no rollback, no state overwrite.
@@ -113,7 +135,7 @@ func (s *Session) runSwitch(target MediaTarget, stale func() bool) error {
 	// The switch landed. Preserve "paused": a paused stream must not start
 	// playing just because its URL changed.
 	s.mu.Lock()
-	if s.switchRun != nil && s.localFile != nil {
+	if pre == nil && s.switchRun != nil && s.localFile != nil {
 		old := s.localFile
 		s.localFile = nil
 		s.mu.Unlock()
@@ -144,6 +166,9 @@ func (s *Session) runSwitch(target MediaTarget, stale func() bool) error {
 	}
 	s.emit(EventState, "media switched to "+target.URL)
 	log.Infof("[PIPELINE:switch] session %s: media switched (share untouched) %q → %q", s.ID, truncateStr(oldURL, 60), truncateStr(target.URL, 60))
+	// Keep the pipeline full: whatever is next-up now starts downloading
+	// in the background while this track plays.
+	s.ensurePrefetchNext()
 	return nil
 }
 
@@ -151,8 +176,37 @@ func (s *Session) runSwitch(target MediaTarget, stale func() bool) error {
 // existing media tab, make the surface presentable, then start playback. It
 // returns errSwitchSuperseded when a newer switch claimed the tab mid-way.
 func (s *Session) applySwitch(target MediaTarget, stale func() bool) error {
+	return s.applySwitchPre(target, stale, nil)
+}
+
+// applySwitchPre is applySwitch with an optional pre-downloaded result: when
+// pre is non-nil it is adopted directly and no download runs inside the
+// switch (the background slot already fetched it while the previous track
+// kept playing).
+func (s *Session) applySwitchPre(target MediaTarget, stale func() bool, pre *downloadResult) error {
 	if run := s.switchRun; run != nil {
-		return run(target, stale)
+		if err := run(target, stale); err != nil {
+			return err
+		}
+		if pre != nil {
+			// Mirror the real adoption bookkeeping the fake stands in
+			// for: lease (idempotent), adopt the new file, free the
+			// previous one. Without this a test could not observe
+			// delete-previous-after-switch.
+			s.leaseMedia(pre)
+			s.mu.Lock()
+			oldToFree := s.localFile
+			s.localFile = &localMedia{
+				id: pre.ID, url: pre.LocalURL, path: pre.Path,
+				expiresAt: pre.ExpiresAt, via: pre.Via, bytes: pre.Bytes,
+				selected: pre.Selected, subtitle: pre.Subtitle,
+			}
+			s.mu.Unlock()
+			if oldToFree != nil && oldToFree.id != pre.ID {
+				s.freeLocalMediaEntry(oldToFree, "switch media completed")
+			}
+		}
+		return nil
 	}
 	media := s.mediaTab()
 	if media == nil {
@@ -163,9 +217,23 @@ func (s *Session) applySwitch(target MediaTarget, stale func() bool) error {
 	navKind := target.Kind
 
 	var newLocal *localMedia
-	if s.playMode == mediateam.ModeDownload && mediateam.IsDownloadable(string(target.Kind)) {
+	if pre != nil {
+		s.leaseMedia(pre)
+		newLocal = &localMedia{
+			id:        pre.ID,
+			url:       pre.LocalURL,
+			path:      pre.Path,
+			expiresAt: pre.ExpiresAt,
+			via:       pre.Via,
+			bytes:     pre.Bytes,
+			selected:  pre.Selected,
+			subtitle:  pre.Subtitle,
+		}
+		navURL = pre.LocalURL
+		navKind = MediaDirect
+	} else if s.playMode == mediateam.ModeDownload && mediateam.IsDownloadable(string(target.Kind)) && !IsLocalMediaURL(target.URL) {
 		gen := s.switchGen.Load()
-		dlID := fmt.Sprintf("ses-%s-g%d", s.ID, gen)
+		dlID := fmt.Sprintf("bg-%s-%06d-z", s.ID, gen)
 		mgr := s.mediaManager()
 		if mgr != nil && mgr.Enabled() {
 			res, err := s.runDownloadWithID(s.downloadCtx(), mgr, target, dlID)

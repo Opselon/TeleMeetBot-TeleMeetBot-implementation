@@ -21,6 +21,24 @@ type DownloadRequest struct {
 	// SubLang requests a caption track alongside the media ("", "off" or a
 	// language code). Best effort: a subtitle failure never fails the video.
 	SubLang string
+	// MaxBytes overrides the manager-wide per-file ceiling for this request
+	// only (0 = manager default). The background-switch path computes it
+	// from the actual free disk plus the current file that will be deleted
+	// after the switch, so a file larger than the fixed default ceiling
+	// can still be fetched when the disk genuinely has room for it. The
+	// override is threaded through every enforcement point: the disk
+	// fence, the direct-fetch Content-Length check and mid-stream copy
+	// cap, yt-dlp's --max-filesize, and post-download verification.
+	MaxBytes int64
+}
+
+// effectiveMaxBytes is the size ceiling that applies to one request: the
+// per-request override when set, otherwise the manager default.
+func (m *Manager) effectiveMaxBytes(req DownloadRequest) int64 {
+	if req.MaxBytes > 0 {
+		return req.MaxBytes
+	}
+	return m.opts.MaxBytes
 }
 
 // Download resolves req into a playable local file.
@@ -70,15 +88,28 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*Result, e
 	}
 
 	// Disk space: refuse before allocating a temp file rather than failing
-	// mid-download with a truncated file.
+	// mid-download with a truncated file. The fence uses the effective
+	// (possibly per-request) ceiling: a background switch whose budget was
+	// derived from free space plus the outgoing file must not be refused
+	// by the fixed default ceiling, and a small override must not demand
+	// more free space than the file it permits.
+	maxBytes := m.effectiveMaxBytes(req)
 	if m.diskFree != nil {
 		if free, ok := m.diskFree(m.opts.Dir); ok {
 			minFree := m.opts.MinFreeBytes
 			if minFree <= 0 {
 				minFree = 256 * 1024 * 1024
 			}
-			if m.opts.MaxBytes > 0 && m.opts.MaxBytes < minFree {
-				minFree = m.opts.MaxBytes
+			if req.MaxBytes > 0 {
+				// The caller already budgeted against free space (with
+				// its own safety margin); the fence only fail-fasts a
+				// disk that is effectively full.
+				if minFree > 64*1024*1024 {
+					minFree = 64 * 1024 * 1024
+				}
+			}
+			if maxBytes > 0 && maxBytes < minFree {
+				minFree = maxBytes
 			}
 			if free < minFree {
 				// Reclaim space from expired, orphan, and temp files first
@@ -112,7 +143,7 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*Result, e
 		var res *directResult
 		err := m.retryTransient(ctx, transientRetryAttempts, transientRetryBaseDelay, "download", id, func(attempt int) error {
 			var ferr error
-			res, ferr = m.fetchDirect(ctx, u, id)
+			res, ferr = m.fetchDirectMax(ctx, u, id, maxBytes)
 			return ferr
 		})
 		if err != nil {
@@ -122,7 +153,7 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*Result, e
 		path, ct, bytes, via = res.Path, res.ContentType, res.Bytes, "http"
 		transcoded = res.Transcoded
 	case "youtube":
-		res, err := m.fetchYTDLP(ctx, u.String(), id, NormalizeQualityPolicy(req.Quality), req.SubLang)
+		res, err := m.fetchYTDLPMax(ctx, u.String(), id, NormalizeQualityPolicy(req.Quality), req.SubLang, maxBytes)
 		if err != nil {
 			m.sweepIDFiles(id)
 			return nil, err
@@ -140,7 +171,7 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*Result, e
 
 	// Re-verify what landed on disk before announcing it to the engine.
 	m.reportStage(kind, u.String(), id, StageVerify)
-	if err := verifyDownloadedFile(path, m.opts.MaxBytes); err != nil {
+	if err := verifyDownloadedFile(path, maxBytes); err != nil {
 		_ = m.deleteManaged(path, "verification failed")
 		m.sweepIDFiles(id)
 		return nil, err
