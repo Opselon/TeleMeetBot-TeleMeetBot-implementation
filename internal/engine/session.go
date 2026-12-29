@@ -196,6 +196,24 @@ type Session struct {
 	mediaPage *rod.Page
 	meetPage  *rod.Page
 
+	// Join race state (joinrace.go), guarded by mu: per-candidate card
+	// status, the winning egress label, and the winner browser's release
+	// (run() defers it exactly like the legacy acquire release).
+	joinRace    []JoinCandidateStatus
+	joinWinner  string
+	raceRelease func()
+	// joinRaceDetailMu serializes aggregated-detail refreshes so two
+	// candidates reporting at once cannot overwrite the card detail with
+	// a stale snapshot computed a moment earlier.
+	joinRaceDetailMu sync.Mutex
+	// joinRaceCandidateRun replaces one candidate's launch+open+join in
+	// package tests; nil in production.
+	joinRaceCandidateRun func(r *joinRace, c *joinCandidate) error
+	// mediaStageTagOff suppresses the "[2/6]" tag on the deferred media
+	// open after a join race: the stage tracker must not rewind from
+	// join (4) back to media (2) and hide the join timing.
+	mediaStageTagOff bool
+
 	// pub tracks Meet's own publication counters between samples.
 	pub publishTracker
 
@@ -415,6 +433,11 @@ type Status struct {
 	Shuffle bool
 	// AutoAdvance reports whether the queue advances when media ends.
 	AutoAdvance bool
+	// JoinRace is the per-egress candidate status while (and after) the
+	// parallel join race runs; empty on the single-browser join path.
+	JoinRace []JoinCandidateStatus `json:"join_race,omitempty"`
+	// JoinWinner is the egress label that won the join race.
+	JoinWinner string `json:"join_winner,omitempty"`
 }
 
 // Elapsed is how long the session has been running.
@@ -460,6 +483,10 @@ func (s *Session) Snapshot() Status {
 		FallbackReason:   s.audioRep.FallbackReason,
 		PlayMode:         string(s.playMode),
 		DownloadProgress: s.downloadProg,
+		JoinWinner:       s.joinWinner,
+	}
+	if len(s.joinRace) > 0 {
+		st.JoinRace = append([]JoinCandidateStatus(nil), s.joinRace...)
 	}
 	s.mu.RUnlock()
 
@@ -691,13 +718,17 @@ func (s *Session) logger() Logger {
 // helpersLock and panics inside rod's Context) is returned unchanged, as is
 // a nil page or a session without a context.
 func (s *Session) bindPageCtx(p *rod.Page) *rod.Page {
-	if p == nil || !s.pageBindable(p) {
-		return p
-	}
 	s.mu.RLock()
 	ctx := s.ctx
 	s.mu.RUnlock()
-	if ctx == nil {
+	return s.bindPageTo(p, ctx)
+}
+
+// bindPageTo is bindPageCtx against an explicit context — a join-race
+// candidate's page is bound to the candidate context, so cancelling a loser
+// unwinds its in-flight CDP calls without touching the winner.
+func (s *Session) bindPageTo(p *rod.Page, ctx context.Context) *rod.Page {
+	if p == nil || ctx == nil || !s.pageBindable(p) {
 		return p
 	}
 	return p.Context(ctx) // rod returns a bound copy; the original is untouched
@@ -767,13 +798,41 @@ func (s *Session) run() {
 			}
 		}
 	}()
-	s.setState(StateStarting, "[1/6] Launching Chromium")
-	s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: starting Chromium browser...", s.ID)
+	// Parallel join race (meet.join_egresses): the meet leg races one
+	// Chromium per egress and the winner becomes the session browser, so
+	// there is no single browser to acquire up front and no media tab
+	// until admission. The download leg below is unchanged and parallel.
+	// Test seams (acquireRun/joinRun) keep the legacy shape they fake.
+	raceEgresses, raceDeclined := s.joinRacePlan()
+	raceMode := len(raceEgresses) > 0 && s.acquireRun == nil && s.joinRun == nil
+	if len(raceEgresses) > 0 && !raceMode {
+		s.log.Infof("[PIPELINE:session] session %s: join race configured but test seams are active; single-browser join", s.ID)
+	} else if raceDeclined != "" {
+		s.log.Infof("[PIPELINE:session] session %s: join race configured but declined (%s); single-browser join", s.ID, raceDeclined)
+	}
+	if raceMode {
+		defer func() {
+			s.mu.RLock()
+			release := s.raceRelease
+			s.mu.RUnlock()
+			if release != nil {
+				release()
+			}
+		}()
+		s.setState(StateStarting, "[1/6] Launching Chromium (join race)")
+		s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: join race browsers launch in the meet leg; download leg runs in parallel", s.ID)
+	} else {
+		s.setState(StateStarting, "[1/6] Launching Chromium")
+		s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: starting Chromium browser...", s.ID)
+	}
 
 	// Prefer a pre-warmed browser (WarmUp enabled): same isolation guarantees
 	// (fresh profile dir), skips the cold process start. On any warm-path
-	// failure fall back to a cold launch.
-	if s.acquireRun != nil {
+	// failure fall back to a cold launch. Race mode acquires nothing here:
+	// each candidate launches its own browser in the meet leg.
+	if raceMode {
+		// No session browser yet; the winner installs itself.
+	} else if s.acquireRun != nil {
 		// Test seam: the fake stands in for browser acquisition, so run()'s
 		// state machine, error handling and panic recovery can be exercised
 		// without launching Chromium.
@@ -803,7 +862,9 @@ func (s *Session) run() {
 		s.mu.Unlock()
 	}
 
-	s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: Chromium ready", s.ID)
+	if !raceMode {
+		s.log.Infof("[PIPELINE:session] [STEP 1/6] session %s: Chromium ready", s.ID)
+	}
 	s.mu.Lock()
 	br := s.browser
 	s.mu.Unlock()
@@ -889,6 +950,16 @@ func (s *Session) run() {
 			// leg's success/failure handoff is exercisable without Chromium.
 			quietMeet()
 			meetErrCh <- s.joinRun()
+			return
+		}
+		if raceMode {
+			// [3/6]+[4/6] as a race: one Chromium per egress, first into
+			// the meeting wins and becomes s.browser/s.meetPage, losers
+			// closed before this returns (see joinrace.go).
+			s.setState(StateJoining, "[3/6] Opening Google Meet (join race)")
+			joinErr := s.runJoinRace(raceEgresses)
+			quietMeet()
+			meetErrCh <- joinErr
 			return
 		}
 		if err := s.openMeet(); err != nil {
@@ -985,7 +1056,11 @@ func (s *Session) run() {
 			}
 		}
 
-		s.setState(StateJoining, "[2/6] Loading media")
+		if raceMode {
+			s.setState(StateJoining, "[2/6] Preparing media (tab opens after join)")
+		} else {
+			s.setState(StateJoining, "[2/6] Loading media")
+		}
 		s.log.Infof("[PIPELINE:session] [STEP 2/6] session %s: opening media tab (url=%s kind=%s)...", s.ID, s.MediaURL, s.MediaKind)
 		// A session that never entered the download stage plays the remote URL
 		// directly — record the honest phase ("browser", not a fallback) so the
@@ -1000,6 +1075,16 @@ func (s *Session) run() {
 				// must not imply a download that never happened.
 				s.setPhase(PhaseBrowser, "", "download not applicable; playing the remote URL directly")
 			}
+		}
+		if raceMode {
+			// The media tab opens only in the race winner, after
+			// admission: tab capture must share the Meet tab's browser,
+			// and a media tab per candidate would multiply RAM and
+			// duplicate the share. The download above already ran in
+			// parallel; this leg is done.
+			s.log.Infof("[PIPELINE:session] [STEP 2/6] session %s: media ready; tab opens in the join-race winner after admission", s.ID)
+			mediaErrCh <- nil
+			return
 		}
 		if s.openRun != nil {
 			// Test seam: the fake stands in for the whole media-tab open, so the
@@ -1241,6 +1326,16 @@ func (s *Session) run() {
 	s.setState(StateAdmitted, "[4/6] Admitted to meeting")
 	s.log.Infof("[PIPELINE:session] [STEP 4/6] session %s: admitted to meeting after %s", s.ID, s.joined.Sub(s.created).Round(time.Second))
 	s.emit(EventJoined, "joined the meeting")
+
+	if raceMode {
+		// The media tab exists only in the winner, from here on.
+		if err := s.openDeferredMedia(); err != nil {
+			if s.ctx.Err() == nil {
+				s.setError(fmt.Errorf("open media tab in join-race winner: %w", err))
+			}
+			return
+		}
+	}
 
 	s.setState(StateSharing, "[5/6] Starting screen share")
 	s.log.Infof("[PIPELINE:session] [STEP 5/6] session %s: presenting tab %q...", s.ID, s.TabTitle)
@@ -1737,6 +1832,18 @@ func (s *Session) watch() {
 	}
 }
 
+// setMediaLoadState reports media-tab loading. On the legacy path that is
+// stage [2/6] while joining; after a join race the media tab opens in the
+// already-admitted winner, so the state stays Admitted and the detail
+// carries no stage tag (the tracker must not rewind past the join timing).
+func (s *Session) setMediaLoadState(detail string) {
+	if s.mediaStageTagOff {
+		s.setState(StateAdmitted, "Admitted — "+stripStageTag(detail))
+		return
+	}
+	s.setState(StateJoining, detail)
+}
+
 // openMedia opens the media tab (player document or the raw link).
 func (s *Session) openMedia() error {
 	b := s.browser
@@ -1812,7 +1919,7 @@ func (s *Session) openMedia() error {
 		};
 	`)
 
-	s.setState(StateJoining, "[2/6] Loading media")
+	s.setMediaLoadState("[2/6] Loading media")
 	s.log.Infof("[PIPELINE:media] session %s: navigating to target %s...", s.ID, target)
 	if err := p.Timeout(50 * time.Second).Navigate(target); err != nil {
 		return fmt.Errorf("load media %s: %w", sourceURL, err)
@@ -1848,7 +1955,7 @@ func (s *Session) openMedia() error {
 	if _, err := p.Activate(); err != nil {
 		s.log.Warnf("[PIPELINE:media] session %s: could not bring media tab to front: %v", s.ID, err)
 	}
-	s.setState(StateJoining, "[2/6] Waiting for playable video")
+	s.setMediaLoadState("[2/6] Waiting for playable video")
 	s.log.Infof("[PIPELINE:media] session %s: preparing the media surface (consent → fit → ready)...", s.ID)
 	if err := s.prepareMedia(p); err != nil {
 		return err
@@ -1899,17 +2006,33 @@ func (s *Session) injectYouTubeCookies(p *rod.Page) error {
 	return nil
 }
 
-// openMeet loads the Meet page.
+// openMeet loads the Meet page in the session browser (legacy path).
 func (s *Session) openMeet() error {
-	p, err := newPage(s.browser, s.mgr.browserCfg)
-	if err != nil {
-		return fmt.Errorf("open meet tab: %w", err)
+	p, lastLoad, err := s.openMeetOn(s.browser, s.ctx, s.setState)
+	if p != nil {
+		s.mu.Lock()
+		s.meetPage = p
+		s.lastMeetLoad = lastLoad
+		s.mu.Unlock()
 	}
-	p = s.bindPageCtx(p)
-	s.mu.Lock()
-	s.meetPage = p
-	s.mu.Unlock()
-	s.setState(StateJoining, "loading meet")
+	return err
+}
+
+// openMeetOn loads the Meet page in an explicit browser bound to ctx: the
+// legacy session browser, or one join-race candidate's Chromium. It returns
+// the page and its load time (the re-entry pacing anchor). The page is
+// returned even on a navigate error so the caller can close it with its
+// browser; report receives the loading state exactly as setState did.
+func (s *Session) openMeetOn(b *rod.Browser, ctx context.Context, report func(state, detail string)) (*rod.Page, time.Time, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p, err := newPage(b, s.mgr.browserCfg)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("open meet tab: %w", err)
+	}
+	p = s.bindPageTo(p, ctx)
+	report(StateJoining, "loading meet")
 	// Record Meet's own peer connections and capture stream before the app
 	// boots: without that, a share that is "presenting" but encoding nothing is
 	// indistinguishable from a healthy one from inside the page.
@@ -1922,20 +2045,24 @@ func (s *Session) openMeet() error {
 		}
 	}
 	if err := p.Timeout(60 * time.Second).Navigate(s.MeetURL); err != nil {
-		return fmt.Errorf("load meet link: %w", err)
+		return p, time.Time{}, fmt.Errorf("load meet link: %w", err)
 	}
 	_ = p.WaitLoad()
-	s.setLastMeetLoad()
+	lastLoad := time.Now()
 	// Bring the Meet tab to the front: a backgrounded tab's page work stalls
 	// in headless Chrome, and the media leg's activation leaves this tab
 	// backgrounded. Only the botcheck case used to activate — the prejoin
 	// screen needs the same treatment from the first observation.
-	s.activateMeetTab()
+	s.activateMeetTabOn(p)
 	// Meet is a SPA: give it a beat to start rendering. The join loop's
 	// event-driven observer (meetStageWait) notices the prejoin screen the
 	// moment it appears, so this only needs to cover the blank page.
-	time.Sleep(400 * time.Millisecond)
-	return nil
+	select {
+	case <-ctx.Done():
+		return p, lastLoad, ctx.Err()
+	case <-time.After(400 * time.Millisecond):
+	}
+	return p, lastLoad, nil
 }
 
 // joinMeeting drives the prejoin screen and lobby, and waits out Google Meet's
@@ -1949,28 +2076,32 @@ func (s *Session) openMeet() error {
 // an open meeting's "Join now" click reports "Joining the meeting…" instead of
 // mislabeling every join as host-gated.
 func (s *Session) joinMeeting() error {
-	timeout := time.Duration(s.mgr.meetCfg.JoinTimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		timeout = 2 * time.Minute
+	j := &meetJoiner{
+		s:        s,
+		page:     s.meetTab(),
+		ctx:      s.ctx,
+		budget:   newJoinBudget(s.mgr.meetCfg, time.Now()),
+		lastLoad: s.lastMeetLoad,
+		report:   s.setState,
 	}
-	deadline := time.Now().Add(timeout)
+	err := s.joinMeetingOn(j)
+	s.mu.Lock()
+	s.lastMeetLoad = j.lastLoad
+	s.mu.Unlock()
+	return err
+}
 
-	// Lobby and host-gate both clear only when the meeting's opener is in the
-	// call; the configured admit wait (default 5 min) bounds that patience
-	// instead of the plain join timeout.
-	admitWait := time.Duration(s.mgr.meetCfg.AdmitWaitSeconds) * time.Second
-	if admitWait <= 0 {
-		admitWait = 5 * time.Minute
-	}
-	var hostWaitStarted time.Time
-	extendWaitForHost := func() {
-		if hostWaitStarted.IsZero() {
-			hostWaitStarted = time.Now()
-		}
-		if d := hostWaitStarted.Add(admitWait); d.After(deadline) {
-			deadline = d
-		}
-	}
+// joinMeetingOn is the join loop against one explicit Meet page (see
+// meetJoiner): the legacy single tab and every join-race candidate run this
+// identical state machine, differing only in page, context, reporting and
+// the shared budget. A candidate that reaches stage=meeting must claim the
+// win (j.claimWin) before it may report admission; a candidate that loses
+// that claim returns errJoinRaceLost at once so its browser closes.
+func (s *Session) joinMeetingOn(j *meetJoiner) error {
+	log := j.logger()
+	timeout := j.budget.timeout
+	admitWait := j.budget.admitWait
+	extendWaitForHost := j.budget.extendWaitForHost
 
 	var lastStage string
 	lastWaitNote := time.Time{}
@@ -2082,18 +2213,18 @@ func (s *Session) joinMeeting() error {
 	// whether the loop had re-read it at all. The fresh stage also seeds
 	// lastStage, so the loop-top observer does not log the same stage twice.
 	reenter := func(attempt int) error {
-		if err := s.reopenMeet(); err != nil {
+		if err := j.reopen(); err != nil {
 			return err
 		}
-		stage, info := s.meetStage()
+		stage, info := s.meetStageOn(j.page)
 		lastStage = stage
-		s.log.Infof("[PIPELINE:meet] session %s: re-entry attempt %d: fresh page stage=%s %q", s.ID, attempt, stage, info)
+		log.Infof("[PIPELINE:meet] session %s: re-entry attempt %d: fresh page stage=%s %q", s.ID, attempt, stage, info)
 		return nil
 	}
 
-	for time.Now().Before(deadline) {
-		if s.ctx.Err() != nil {
-			return s.ctx.Err()
+	for time.Now().Before(j.budget.deadlineTime()) {
+		if j.ctx != nil && j.ctx.Err() != nil {
+			return j.ctx.Err()
 		}
 		// pace is the delay before the next stage poll. States that can change
 		// on their own (loading, prejoin, lobby) need a short poll; a host-gated
@@ -2101,10 +2232,10 @@ func (s *Session) joinMeeting() error {
 		// sub-second is pure CDP churn (it used to re-render the dashboard card
 		// and rewrite the state file ~1.2x/second for minutes on end).
 		pace := 900 * time.Millisecond
-		stage, info := s.meetStageWait(joinPollWait)
+		stage, info := s.meetStageWaitOn(j.page, joinPollWait)
 		if stage != lastStage {
 			lastStage = stage
-			s.log.Infof("session %s: meet stage=%s %q", s.ID, stage, info)
+			log.Infof("session %s: meet stage=%s %q", s.ID, stage, info)
 		}
 		// Per-stage episode trackers reset the moment the page leaves the
 		// stage; a decisive stage other than botcheck also ends the
@@ -2130,35 +2261,45 @@ func (s *Session) joinMeeting() error {
 		}
 		switch stage {
 		case "meeting":
+			// First to stage=meeting wins the race atomically, before
+			// the confirmation checks: a loser that was admitted a
+			// moment later must close NOW, not after its own verify
+			// round-trips, or two participants sit in the call.
+			if !j.claimed {
+				if j.claimWin != nil && !j.claimWin() {
+					return errJoinRaceLost
+				}
+				j.claimed = true
+			}
 			if !meetingConfirmed {
-				ok, why := s.verifyInMeeting()
+				ok, why := s.verifyInMeetingOn(j.page)
 				switch {
 				case ok:
 					meetingConfirmed = true
-					s.log.Infof("[PIPELINE:meet] session %s: meeting entry verified (%s)", s.ID, why)
+					log.Infof("[PIPELINE:meet] session %s: meeting entry verified (%s)", s.ID, why)
 				case confirmChecks < maxMeetingConfirmChecks:
 					// The page claims the meeting but no participant-grade
 					// signal agrees yet (the media transport takes a beat to
 					// come up right after admission): confirm before claiming.
 					confirmChecks++
-					s.log.Infof("[PIPELINE:meet] session %s: meeting stage unverified (%s), confirming (%d/%d)",
+					log.Infof("[PIPELINE:meet] session %s: meeting stage unverified (%s), confirming (%d/%d)",
 						s.ID, why, confirmChecks, maxMeetingConfirmChecks)
-					s.setState(StateJoining, "[4/6] Confirming meeting entry…")
+					j.report(StateJoining, "[4/6] Confirming meeting entry…")
 					pace = 900 * time.Millisecond
 				default:
 					// The page keeps claiming the meeting without
 					// corroboration: accept it and let the watch loop own the
 					// ground truth from here on.
 					meetingConfirmed = true
-					s.log.Warnf("[PIPELINE:meet] session %s: meeting stage never verified (%s); accepting, the watch loop keeps checking", s.ID, why)
+					log.Warnf("[PIPELINE:meet] session %s: meeting stage never verified (%s); accepting, the watch loop keeps checking", s.ID, why)
 				}
 			}
 			if !meetingConfirmed {
 				break
 			}
-			s.log.Infof("[PIPELINE:meet] session %s: joined the meeting (meeting stage detected)", s.ID)
-			s.setState(StateAdmitted, "[4/6] Admitted to meeting")
-			s.turnOffMeetingCamera()
+			log.Infof("[PIPELINE:meet] session %s: joined the meeting (meeting stage detected)", s.ID)
+			j.report(StateAdmitted, "[4/6] Admitted to meeting")
+			s.turnOffMeetingCameraOn(j.page)
 			return nil
 		case "lobby":
 			// The knock registered: the click bookkeeping resets.
@@ -2169,7 +2310,7 @@ func (s *Session) joinMeeting() error {
 			// them, and no amount of retrying lifts it — the meeting's host
 			// must tap Admit. Say exactly that, or the operator reads
 			// "waiting for host" as a stuck bot.
-			s.setState(StateWaitingForAdmission, "[4/6] The bot knocked — tap Admit in your meeting to let it in")
+			j.report(StateWaitingForAdmission, "[4/6] The bot knocked — tap Admit in your meeting to let it in")
 			// A knock can be dropped: the lobby then never admits, and
 			// waiting it out until the host deadline strands the bot.
 			// Re-request entry on the blocked cadence — reopenMeet returns
@@ -2181,7 +2322,7 @@ func (s *Session) joinMeeting() error {
 			}
 			if waited := time.Since(lobbySince); waited >= computeReloadInterval(lobbyReloads+2) {
 				lobbyReloads++
-				s.log.Infof("[PIPELINE:meet] session %s: lobby never admitted after %s, re-requesting entry to knock again (attempt %d)",
+				log.Infof("[PIPELINE:meet] session %s: lobby never admitted after %s, re-requesting entry to knock again (attempt %d)",
 					s.ID, waited.Round(time.Second), lobbyReloads)
 				if err := reenter(lobbyReloads); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
@@ -2190,7 +2331,7 @@ func (s *Session) joinMeeting() error {
 				pace = 2 * time.Second
 			} else {
 				pace = lobbyPollInterval
-				s.logHostWait(&lastWaitNote, "lobby", "knocked, waiting for the host to admit it", lobbyReloads, hostWaitStarted)
+				logHostWait(log, s.ID, &lastWaitNote, "lobby", "knocked, waiting for the host to admit it", lobbyReloads, j.budget.hostWait())
 			}
 		case "blocked":
 			if phrase := blockedFatalPhrase(info); phrase != "" {
@@ -2218,9 +2359,9 @@ func (s *Session) joinMeeting() error {
 			resetClick()
 			extendWaitForHost()
 			if kind == "host-not-started" {
-				s.setState(StateWaitingForAdmission, "[4/6] Meeting hasn't started yet: waiting for the host to start it")
+				j.report(StateWaitingForAdmission, "[4/6] Meeting hasn't started yet: waiting for the host to start it")
 			} else {
-				s.setState(StateWaitingForAdmission, "[4/6] Google won't let guests in yet — waiting for the host gate to lift")
+				j.report(StateWaitingForAdmission, "[4/6] Google won't let guests in yet — waiting for the host gate to lift")
 			}
 			// The blocked page also bounces back to Meet's home screen
 			// after ~60 s, so re-request entry on a bounded cadence
@@ -2229,11 +2370,11 @@ func (s *Session) joinMeeting() error {
 			// nothing, not to the dashboard text where every increment forces
 			// a message edit and a state-file rewrite.
 			interval := currentReloadWait
-			if time.Since(s.lastMeetLoad) >= interval {
+			if time.Since(j.lastLoad) >= interval {
 				reloadCount++
 				currentReloadWait = computeReloadInterval(reloadCount)
-				s.log.Infof("[PIPELINE:meet] session %s: meeting not accepting guests (%s), re-requesting entry (attempt %d, waited %s)",
-					s.ID, kind, reloadCount, time.Since(hostWaitStarted).Round(time.Second))
+				log.Infof("[PIPELINE:meet] session %s: meeting not accepting guests (%s), re-requesting entry (attempt %d, waited %s)",
+					s.ID, kind, reloadCount, time.Since(j.budget.hostWait()).Round(time.Second))
 				if err := reenter(reloadCount); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
@@ -2242,7 +2383,7 @@ func (s *Session) joinMeeting() error {
 				// Nothing can change until the next re-request: wait it out
 				// (bounded, so admission is still noticed quickly).
 				pace = blockedPollInterval
-				if remaining := interval - time.Since(s.lastMeetLoad); remaining < pace {
+				if remaining := interval - time.Since(j.lastLoad); remaining < pace {
 					// Never trim the wait to nothing: a sub-tick pace would
 					// turn the last moments before a reload into a poll storm.
 					if remaining < 250*time.Millisecond {
@@ -2250,7 +2391,7 @@ func (s *Session) joinMeeting() error {
 					}
 					pace = remaining
 				}
-				s.logHostWait(&lastWaitNote, "blocked", "meeting not accepting guests yet ("+kind+")", reloadCount, hostWaitStarted)
+				logHostWait(log, s.ID, &lastWaitNote, "blocked", "meeting not accepting guests yet ("+kind+")", reloadCount, j.budget.hostWait())
 			}
 		case "login":
 			// A sign-in screen is not proof the meeting requires sign-in.
@@ -2263,7 +2404,7 @@ func (s *Session) joinMeeting() error {
 			// is a genuine gate a guest cannot pass. Anything else is the
 			// bounce, and the bot re-enters as a guest on the blocked
 			// stage's cadence until the gate lifts or the deadline hits.
-			if s.meetSignInGate() {
+			if s.meetSignInGateOn(j.page) {
 				if len(s.googleCookies) > 0 {
 					return errors.New("Google account cookies were rejected or expired; please re-export and update via /account")
 				}
@@ -2271,13 +2412,13 @@ func (s *Session) joinMeeting() error {
 			}
 			resetClick()
 			extendWaitForHost()
-			s.setState(StateWaitingForAdmission, "[4/6] Meeting sent us back to the sign-in screen: re-entering as a guest…")
+			j.report(StateWaitingForAdmission, "[4/6] Meeting sent us back to the sign-in screen: re-entering as a guest…")
 			interval := currentReloadWait
-			if time.Since(s.lastMeetLoad) >= interval {
+			if time.Since(j.lastLoad) >= interval {
 				reloadCount++
 				currentReloadWait = computeReloadInterval(reloadCount)
-				s.log.Infof("[PIPELINE:meet] session %s: sign-in screen is the bounced home page, re-requesting entry as a guest (attempt %d, waited %s)",
-					s.ID, reloadCount, time.Since(hostWaitStarted).Round(time.Second))
+				log.Infof("[PIPELINE:meet] session %s: sign-in screen is the bounced home page, re-requesting entry as a guest (attempt %d, waited %s)",
+					s.ID, reloadCount, time.Since(j.budget.hostWait()).Round(time.Second))
 				if err := reenter(reloadCount); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
 				}
@@ -2286,7 +2427,7 @@ func (s *Session) joinMeeting() error {
 				// Nothing can change until the next re-request: wait it out
 				// (bounded, so admission is still noticed quickly).
 				pace = blockedPollInterval
-				if remaining := interval - time.Since(s.lastMeetLoad); remaining < pace {
+				if remaining := interval - time.Since(j.lastLoad); remaining < pace {
 					// Never trim the wait to nothing: a sub-tick pace would
 					// turn the last moments before a reload into a poll storm.
 					if remaining < 250*time.Millisecond {
@@ -2294,7 +2435,7 @@ func (s *Session) joinMeeting() error {
 					}
 					pace = remaining
 				}
-				s.logHostWait(&lastWaitNote, "login", "bounced to the sign-in screen, waiting to re-enter as a guest", reloadCount, hostWaitStarted)
+				logHostWait(log, s.ID, &lastWaitNote, "login", "bounced to the sign-in screen, waiting to re-enter as a guest", reloadCount, j.budget.hostWait())
 			}
 		case "botcheck":
 			// Google's bot-verification interstitial, shown to datacenter
@@ -2322,17 +2463,17 @@ func (s *Session) joinMeeting() error {
 			}
 			if !botcheckDiagDone {
 				botcheckDiagDone = true
-				s.log.Warnf("[PIPELINE:meet] session %s: browser-verification screen: %s", s.ID, s.dumpBotcheckDiagnostic())
+				log.Warnf("[PIPELINE:meet] session %s: browser-verification screen: %s", s.ID, s.dumpBotcheckDiagnosticOn(j.page))
 			}
-			if s.clickGotIt() {
-				s.log.Infof("[PIPELINE:meet] session %s: dismissed the sign-in prompt on the browser-verification screen", s.ID)
+			if s.clickGotItOn(j.page) {
+				log.Infof("[PIPELINE:meet] session %s: dismissed the sign-in prompt on the browser-verification screen", s.ID)
 			}
-			s.activateMeetTab()
-			s.setState(StateWaitingForAdmission, "[4/6] Google is checking the browser — waiting for verification to clear…")
+			s.activateMeetTabOn(j.page)
+			j.report(StateWaitingForAdmission, "[4/6] Google is checking the browser — waiting for verification to clear…")
 			if waited := time.Since(botcheckSince); waited >= botcheckPatience {
 				if botcheckReloads < botcheckMaxReloads {
 					botcheckReloads++
-					s.log.Infof("[PIPELINE:meet] session %s: browser verification unresolved after %s, reloading the meeting page (attempt %d/%d)",
+					log.Infof("[PIPELINE:meet] session %s: browser verification unresolved after %s, reloading the meeting page (attempt %d/%d)",
 						s.ID, waited.Round(time.Second), botcheckReloads, botcheckMaxReloads)
 					if err := reenter(botcheckReloads); err != nil {
 						return fmt.Errorf("reload the meeting page: %w", err)
@@ -2341,13 +2482,13 @@ func (s *Session) joinMeeting() error {
 					botcheckDiagDone = false
 					pace = 2 * time.Second
 				} else {
-					s.log.Warnf("[PIPELINE:meet] session %s: browser verification still unresolved after %d reloads: %s",
-						s.ID, botcheckReloads, s.dumpBotcheckDiagnostic())
+					log.Warnf("[PIPELINE:meet] session %s: browser verification still unresolved after %d reloads: %s",
+						s.ID, botcheckReloads, s.dumpBotcheckDiagnosticOn(j.page))
 					return fmt.Errorf("meet join failed: Google's browser verification (\"confirm you're not a bot\") never resolved after %d page reloads and %s — the browser could not be verified from this network; retry later or from a non-datacenter network. no knock was ever sent and no host admission was awaited, so this is not a host-admission wait", botcheckReloads, time.Since(botcheckSince).Round(time.Second))
 				}
 			} else {
 				pace = 2 * time.Second
-				s.logHostWait(&lastWaitNote, "botcheck", "browser verification running, waiting for the prejoin screen", botcheckReloads, botcheckSince)
+				logHostWait(log, s.ID, &lastWaitNote, "botcheck", "browser verification running, waiting for the prejoin screen", botcheckReloads, botcheckSince)
 			}
 		case "signin-dialog":
 			// Google's sign-in dialog, served to signed-out guests before
@@ -2364,21 +2505,21 @@ func (s *Session) joinMeeting() error {
 			if signinSince.IsZero() {
 				signinSince = time.Now()
 			}
-			s.setState(StateJoining, "[4/6] Google asks how to join — continuing as a guest…")
-			clicked := s.clickContinueAsGuest()
+			j.report(StateJoining, "[4/6] Google asks how to join — continuing as a guest…")
+			clicked := s.clickContinueAsGuestOn(j.page)
 			signinClicks++
 			if !clicked {
-				s.log.Warnf("[PIPELINE:meet] session %s: sign-in dialog present but no \"Continue as guest\" button could be clicked (attempt %d/%d)", s.ID, signinClicks, maxSigninClicks)
+				log.Warnf("[PIPELINE:meet] session %s: sign-in dialog present but no \"Continue as guest\" button could be clicked (attempt %d/%d)", s.ID, signinClicks, maxSigninClicks)
 			}
 			// Verify the dialog is gone before doing anything else: a
 			// fresh classification, not an assumption. Meet needs a beat
 			// to render the prejoin screen after the click.
-			if err := s.ctxSleep(1 * time.Second); err != nil {
+			if err := j.sleep(1 * time.Second); err != nil {
 				return err
 			}
-			afterStage, afterInfo := s.meetStage()
+			afterStage, afterInfo := s.meetStageOn(j.page)
 			lastStage = afterStage
-			s.log.Infof("[PIPELINE:meet] session %s: after \"Continue as guest\" (click %d): fresh stage=%s %q", s.ID, signinClicks, afterStage, afterInfo)
+			log.Infof("[PIPELINE:meet] session %s: after \"Continue as guest\" (click %d): fresh stage=%s %q", s.ID, signinClicks, afterStage, afterInfo)
 			if afterStage == "signin-dialog" {
 				if signinClicks >= maxSigninClicks {
 					return fmt.Errorf("meet join failed: Google's sign-in dialog would not dismiss — \"Continue as guest\" had no effect after %d clicks in %s (the dialog may render where the bot cannot click it). the guest name was never filled and Join was never clicked behind the dialog", signinClicks, time.Since(signinSince).Round(time.Second))
@@ -2388,15 +2529,15 @@ func (s *Session) joinMeeting() error {
 				pace = 900 * time.Millisecond
 			}
 		case "prejoin":
-			s.setState(StateJoining, "[4/6] Prejoin screen: preparing and joining")
+			j.report(StateJoining, "[4/6] Prejoin screen: preparing and joining")
 			// Entry work, once per prejoin observation run: bring the tab
 			// to the front (openMeet already did, but a reload or a
 			// backgrounded tab can undo it) and mute the devices. Muting
 			// every iteration between fill and click was pure CDP churn.
 			if !prejoinEntered {
 				prejoinEntered = true
-				s.activateMeetTab()
-				s.mutePrejoinDevices()
+				s.activateMeetTabOn(j.page)
+				s.mutePrejoinDevicesOn(j.page)
 			}
 			// The name field gates the Join button: Meet keeps it disabled
 			// while the field is empty, and clickJoin skips disabled
@@ -2408,16 +2549,16 @@ func (s *Session) joinMeeting() error {
 			// or the loop spins in prejoin forever clicking nothing. A
 			// page with no name field at all (knock-only prejoin) is not
 			// a fill failure and still clicks.
-			filled, namePresent := s.fillGuestNameDetailed()
+			filled, namePresent := s.fillGuestNameDetailedOn(j.page)
 			// The Join button gates entry too: verify it is actually
 			// clickable after the fill before any click is attempted.
-			joinPresent, joinEnabled := s.joinNowEnabled()
+			joinPresent, joinEnabled := s.joinNowEnabledOn(j.page)
 			if joinEnabled {
 				noJoinSince = time.Time{}
 			}
 			switch {
 			case namePresent && !filled:
-				s.log.Warnf("[PIPELINE:meet] session %s: guest name field is present but could not be filled; not clicking Join", s.ID)
+				log.Warnf("[PIPELINE:meet] session %s: guest name field is present but could not be filled; not clicking Join", s.ID)
 				pace = 900 * time.Millisecond
 			case !joinEnabled:
 				// A Join button that exists but stays disabled after the
@@ -2430,9 +2571,9 @@ func (s *Session) joinMeeting() error {
 				if noJoinSince.IsZero() {
 					noJoinSince = time.Now()
 					if joinPresent {
-						s.log.Warnf("[PIPELINE:meet] session %s: Join button is present but disabled after the name fill; not clicking until Google enables it", s.ID)
+						log.Warnf("[PIPELINE:meet] session %s: Join button is present but disabled after the name fill; not clicking until Google enables it", s.ID)
 					} else {
-						s.log.Warnf("[PIPELINE:meet] session %s: prejoin screen offers no Join button; waiting for one to appear", s.ID)
+						log.Warnf("[PIPELINE:meet] session %s: prejoin screen offers no Join button; waiting for one to appear", s.ID)
 					}
 				}
 				if waited := time.Since(noJoinSince); waited >= prejoinNoButtonTimeout {
@@ -2449,7 +2590,7 @@ func (s *Session) joinMeeting() error {
 				if prejoinReloads > maxPrejoinReloads {
 					return fmt.Errorf("meet join failed: %d Join clicks never left the prejoin screen across %d page reloads — Google ignored every Join click (the guest identity may never have been established); not looping reloads", unlandedClicks, prejoinReloads-1)
 				}
-				s.log.Infof("[PIPELINE:meet] session %s: %d join clicks never left the prejoin screen, reloading the page (reload %d/%d)", s.ID, unlandedClicks, prejoinReloads, maxPrejoinReloads)
+				log.Infof("[PIPELINE:meet] session %s: %d join clicks never left the prejoin screen, reloading the page (reload %d/%d)", s.ID, unlandedClicks, prejoinReloads, maxPrejoinReloads)
 				resetClick()
 				if err := reenter(prejoinReloads); err != nil {
 					return fmt.Errorf("reload the meeting page: %w", err)
@@ -2461,16 +2602,16 @@ func (s *Session) joinMeeting() error {
 				if !clickAt.IsZero() {
 					unlandedClicks++
 				}
-				clicked, label := s.clickJoin()
+				clicked, label := s.clickJoinOn(j.page)
 				if clicked {
 					confirmClick(label)
-					s.log.Infof("[PIPELINE:meet] session %s: clicked %q", s.ID, label)
+					log.Infof("[PIPELINE:meet] session %s: clicked %q", s.ID, label)
 					// An open meeting answers "Join now" within a second or
 					// two; a genuine admission need moves to the knock lobby,
 					// where the "Waiting for host to admit bot" message comes
 					// from. Saying "waiting for host" HERE would mislabel
 					// every open meeting as host-gated.
-					s.setState(StateJoining, "[4/6] Joining the meeting…")
+					j.report(StateJoining, "[4/6] Joining the meeting…")
 					pace = joinClickPace
 				} else {
 					pace = 900 * time.Millisecond
@@ -2483,7 +2624,7 @@ func (s *Session) joinMeeting() error {
 		default:
 			// Unknown/loading: a little patience.
 		}
-		if err := s.ctxSleep(pace); err != nil {
+		if err := j.sleep(pace); err != nil {
 			return err
 		}
 	}
@@ -2497,7 +2638,7 @@ func (s *Session) joinMeeting() error {
 	if lastStage == "botcheck" || (botcheckOnly && botcheckReloads > 0) {
 		return fmt.Errorf("meet join timed out after %s: Google's browser verification never resolved (browser verification stalled; last stage=%s, reloads=%d). no knock was sent and no host admission was awaited — retry later or from a non-datacenter network", timeout, lastStage, botcheckReloads)
 	}
-	if !hostWaitStarted.IsZero() {
+	if !j.budget.hostWait().IsZero() {
 		// Honest by construction: the error quotes what Google's page
 		// actually said (lastBlockedInfo) and names both configured
 		// budgets — the join timeout that bounded the first attempt and
@@ -2509,7 +2650,7 @@ func (s *Session) joinMeeting() error {
 		// the error says what is known — Google kept refusing guest
 		// entry — and offers the two live possibilities instead of
 		// presenting the bot's inference as Google's fact.
-		waited := deadline.Sub(hostWaitStarted).Round(time.Second)
+		waited := j.budget.deadlineTime().Sub(j.budget.hostWait()).Round(time.Second)
 		if sawHostNotStarted {
 			return fmt.Errorf("timed out waiting %s for the meeting to accept guests (join timeout %s + host-gate patience %s; re-entry attempts=%d; last page: %q). Google said the meeting hadn't started — the meeting opener must be inside the call with the account that created the link; the bot joins automatically the moment the room opens", waited, timeout, admitWait, reloadCount, lastBlockedInfo)
 		}
@@ -2520,7 +2661,12 @@ func (s *Session) joinMeeting() error {
 
 // logHostWait emits a bounded heartbeat while the bot waits for a host, so a
 // long host-restricted wait stays diagnosable without a log line per poll.
+// logHostWait is the session-logger wrapper kept for the legacy join path.
 func (s *Session) logHostWait(last *time.Time, stage, what string, attempts int, since time.Time) {
+	logHostWait(s.logger(), s.ID, last, stage, what, attempts, since)
+}
+
+func logHostWait(log Logger, id SessionID, last *time.Time, stage, what string, attempts int, since time.Time) {
 	if !last.IsZero() && time.Since(*last) < hostWaitHeartbeat {
 		return
 	}
@@ -2530,10 +2676,10 @@ func (s *Session) logHostWait(last *time.Time, stage, what string, attempts int,
 		waited = time.Since(since).Round(time.Second).String()
 	}
 	if attempts > 0 {
-		s.log.Infof("[PIPELINE:meet] session %s: %s (%s), waited %s, re-entry attempts=%d", s.ID, what, stage, waited, attempts)
+		log.Infof("[PIPELINE:meet] session %s: %s (%s), waited %s, re-entry attempts=%d", id, what, stage, waited, attempts)
 		return
 	}
-	s.log.Infof("[PIPELINE:meet] session %s: %s (%s), waited %s", s.ID, what, stage, waited)
+	log.Infof("[PIPELINE:meet] session %s: %s (%s), waited %s", id, what, stage, waited)
 }
 
 // reopenMeet reloads the meeting link on the existing tab (never a new one), so

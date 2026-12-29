@@ -228,6 +228,34 @@ func backKB() *tgbotapi.InlineKeyboardMarkup {
 	}}
 }
 
+// joinRaceLine renders the parallel join race per egress: which countries
+// are trying, blocked, or joined. It renders only when a race is configured
+// (st.JoinRace non-empty); the words change only on candidate state
+// changes, so the 15s card-edit throttle is never fighting this line.
+func joinRaceLine(st engine.Status) string {
+	if len(st.JoinRace) == 0 {
+		return ""
+	}
+	parts := make([]string, len(st.JoinRace))
+	for i, c := range st.JoinRace {
+		icon := "⏳"
+		switch c.State {
+		case "joined":
+			icon = "✅"
+		case "blocked", "botcheck":
+			icon = "⛔"
+		case "lobby":
+			icon = "🛎"
+		case "failed":
+			icon = "❌"
+		case "closed", "skipped", "queued":
+			icon = "▫️"
+		}
+		parts[i] = icon + " " + esc(c.Name) + " " + esc(c.State)
+	}
+	return "🏁 <b>Join race:</b> " + strings.Join(parts, " · ") + "\n"
+}
+
 // sessionCardText renders one session card.
 func sessionCardText(st engine.Status) string {
 	var sb strings.Builder
@@ -252,6 +280,9 @@ func sessionCardText(st engine.Status) string {
 		sb.WriteString(" — " + esc(truncate(st.Detail, 120)))
 	}
 	sb.WriteString("\n")
+	if line := joinRaceLine(st); line != "" {
+		sb.WriteString(line)
+	}
 	if st.AudioTrack != "" {
 		sb.WriteString(fmt.Sprintf("🎵 Audio: <b>%s</b>", esc(st.AudioTrack)))
 		if st.AudioLang != "" {

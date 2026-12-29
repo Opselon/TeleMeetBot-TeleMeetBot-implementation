@@ -300,13 +300,17 @@ type sessionView struct {
 	PhaseUserReason string `json:"phase_user_reason,omitempty"`
 	// PhaseFailedMethod names the transport that failed for the
 	// failed/fallback phases ("download" | "browser"); empty elsewhere.
-	PhaseFailedMethod string                  `json:"phase_failed_method,omitempty"`
-	QueueLen          int                     `json:"queue_len"`
-	QueueIdx          int                     `json:"queue_idx"`
-	HasNext           bool                    `json:"has_next"`
-	HasPrev           bool                    `json:"has_prev"`
-	Stages            []engine.StageTiming    `json:"stages,omitempty"`
-	Download          engine.DownloadProgress `json:"download,omitempty"`
+	PhaseFailedMethod string               `json:"phase_failed_method,omitempty"`
+	QueueLen          int                  `json:"queue_len"`
+	QueueIdx          int                  `json:"queue_idx"`
+	HasNext           bool                 `json:"has_next"`
+	HasPrev           bool                 `json:"has_prev"`
+	Stages            []engine.StageTiming `json:"stages,omitempty"`
+	// JoinRace is the per-egress parallel-join candidate status;
+	// JoinWinner names the egress that got in.
+	JoinRace   []engine.JoinCandidateStatus `json:"join_race,omitempty"`
+	JoinWinner string                       `json:"join_winner,omitempty"`
+	Download   engine.DownloadProgress      `json:"download,omitempty"`
 }
 
 func viewOf(s *engine.Session) sessionView {
@@ -325,6 +329,7 @@ func viewOf(s *engine.Session) sessionView {
 		QueueLen:          st.QueueLength, QueueIdx: st.QueueIndex,
 		HasNext: st.HasNext, HasPrev: st.HasPrevious,
 		Stages: st.Stages, Download: st.DownloadProgress,
+		JoinRace: st.JoinRace, JoinWinner: st.JoinWinner,
 	}
 }
 
