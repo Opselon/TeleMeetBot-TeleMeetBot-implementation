@@ -244,6 +244,54 @@ type MeetConfig struct {
 	// (defaults 120s + 300s = 5m), not either value alone — the timeout
 	// error names both. 0 keeps the 300s default (it does not wait forever).
 	AdmitWaitSeconds int `yaml:"admit_wait_seconds"`
+	// JoinEgresses enables the parallel join race: Google's guest
+	// acceptance is per-exit-IP intermittent (one egress is served the
+	// host gate for every re-entry while another walks straight in), so
+	// the join stage races one Chromium per listed egress — each with its
+	// own temp profile and proxy, same guest name, muted prejoin — and
+	// the first candidate to reach the meeting wins; every loser is
+	// closed immediately. The media tab opens only in the winner, after
+	// admission; the download leg still runs in parallel. Empty (the
+	// default) keeps the historical single-browser join on
+	// browser.proxy exactly as before.
+	//
+	// Example (Psiphon country forwarders on the Docker bridge):
+	//   join_egresses:
+	//     - {name: FR, proxy: "socks5://172.17.0.1:40001"}
+	//     - {name: DE, proxy: "socks5://172.17.0.1:40002"}
+	//     - {name: NL, proxy: "socks5://172.17.0.1:40003"}
+	//     - {name: GB, proxy: "socks5://172.17.0.1:40004"}
+	// Entries past JoinParallel are fallbacks: one launches only when a
+	// running candidate fails terminally and join budget remains.
+	JoinEgresses []JoinEgressConfig `yaml:"join_egresses"`
+	// JoinParallel caps how many race candidates run at once. 0 keeps
+	// the default of 3 (or the egress count when smaller). The effective
+	// concurrency is additionally capped by available memory — see
+	// JoinCandidateMemoryMB / JoinMemoryReserveMB — so a small host
+	// degrades to fewer candidates instead of swapping.
+	JoinParallel int `yaml:"join_parallel"`
+	// JoinStaggerSeconds spaces candidate launches so a fast first
+	// candidate can win before later browsers are even started (and so
+	// three Chromium cold starts do not hit the CPU in the same second).
+	// Unset keeps the 3s default; an explicit 0 launches all at once.
+	JoinStaggerSeconds *int `yaml:"join_stagger_seconds"`
+	// JoinCandidateMemoryMB is the per-candidate memory budget used by
+	// the concurrency cap (measured ~520 MiB PSS for one headful
+	// 1920x1080 Meet prejoin Chromium on the production host). 0 keeps
+	// the 550 MiB default.
+	JoinCandidateMemoryMB int `yaml:"join_candidate_memory_mb"`
+	// JoinMemoryReserveMB is the available memory the race must leave
+	// for the rest of the host (download, winner growth into media +
+	// share, other services). 0 keeps the 400 MiB default.
+	JoinMemoryReserveMB int `yaml:"join_memory_reserve_mb"`
+}
+
+// JoinEgressConfig is one named join-race egress: a display label for the
+// card/log (a country code by convention) and the proxy that candidate's
+// Chromium uses for the Meet tab. "direct" races the host's own egress.
+type JoinEgressConfig struct {
+	Name  string `yaml:"name"`
+	Proxy string `yaml:"proxy"`
 }
 
 // LimitsConfig caps resource usage.
@@ -503,6 +551,10 @@ func (c *Config) normalize() {
 			c.Meet.CaptureSource = "TeleMeet Media"
 		}
 	}
+	for i := range c.Meet.JoinEgresses {
+		c.Meet.JoinEgresses[i].Name = strings.TrimSpace(c.Meet.JoinEgresses[i].Name)
+		c.Meet.JoinEgresses[i].Proxy = strings.TrimSpace(c.Meet.JoinEgresses[i].Proxy)
+	}
 	if c.Limits.MaxSessions <= 0 {
 		c.Limits.MaxSessions = 1
 	}
@@ -646,6 +698,54 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Meet.CaptureSource) == "" {
 		problems = append(problems, "meet.capture_source is empty")
+	}
+	if len(c.Meet.JoinEgresses) > 6 {
+		problems = append(problems, "meet.join_egresses must list at most 6 egresses")
+	}
+	joinNames := map[string]bool{}
+	joinProxies := map[string]bool{}
+	for i, e := range c.Meet.JoinEgresses {
+		if e.Name == "" {
+			problems = append(problems, fmt.Sprintf("meet.join_egresses[%d].name is empty", i))
+		} else if joinNames[strings.ToLower(e.Name)] {
+			problems = append(problems, fmt.Sprintf("meet.join_egresses[%d].name %q is duplicated", i, e.Name))
+		}
+		joinNames[strings.ToLower(e.Name)] = true
+		p := strings.TrimSpace(e.Proxy)
+		if p == "" {
+			problems = append(problems, fmt.Sprintf("meet.join_egresses[%d].proxy is empty", i))
+			continue
+		}
+		// Two candidates on the same egress are not a race: Google's
+		// guest gate is per exit IP, so a duplicated proxy only burns
+		// RAM. Reject it at config time instead of silently racing
+		// one egress against itself.
+		if joinProxies[strings.ToLower(p)] {
+			problems = append(problems, fmt.Sprintf("meet.join_egresses[%d].proxy duplicates an earlier egress; each candidate needs a different exit IP", i))
+		}
+		joinProxies[strings.ToLower(p)] = true
+		if strings.EqualFold(p, "direct") || strings.EqualFold(p, "direct://") {
+			continue
+		}
+		u, err := url.Parse(p)
+		switch {
+		case err != nil || u.Host == "":
+			problems = append(problems, fmt.Sprintf("meet.join_egresses[%d].proxy is not a valid proxy URL (want scheme://host:port or \"direct\")", i))
+		case u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h":
+			problems = append(problems, fmt.Sprintf("meet.join_egresses[%d].proxy scheme must be http, https, socks5 or socks5h", i))
+		}
+	}
+	if c.Meet.JoinParallel < 0 || c.Meet.JoinParallel > 6 {
+		problems = append(problems, "meet.join_parallel must be within 0..6 (0 keeps the default of 3)")
+	}
+	if c.Meet.JoinStaggerSeconds != nil && (*c.Meet.JoinStaggerSeconds < 0 || *c.Meet.JoinStaggerSeconds > 15) {
+		problems = append(problems, "meet.join_stagger_seconds must be within 0..15")
+	}
+	if c.Meet.JoinCandidateMemoryMB < 0 || c.Meet.JoinCandidateMemoryMB > 4096 {
+		problems = append(problems, "meet.join_candidate_memory_mb must be within 0..4096 (0 keeps the 550 default)")
+	}
+	if c.Meet.JoinMemoryReserveMB < 0 || c.Meet.JoinMemoryReserveMB > 8192 {
+		problems = append(problems, "meet.join_memory_reserve_mb must be within 0..8192 (0 keeps the 400 default)")
 	}
 	if c.Meet.PresentMode == "tab" && strings.Contains(strings.ToLower(c.Meet.CaptureSource), "entire screen") {
 		problems = append(problems, `meet.capture_source looks like a screen source but present_mode is "tab"`)

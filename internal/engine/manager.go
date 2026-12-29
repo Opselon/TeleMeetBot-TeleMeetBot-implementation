@@ -119,6 +119,15 @@ type MediaOptions struct {
 	DownloadBaseDir string
 }
 
+// JoinEgress is one named egress in the parallel join race: Name is the
+// card/log label (a country code by convention), Proxy is that candidate
+// Chromium's proxy ("direct" races the host's own egress). See
+// config.MeetConfig.JoinEgresses and joinrace.go.
+type JoinEgress struct {
+	Name  string
+	Proxy string
+}
+
 // MeetOptions is the Google Meet configuration.
 type MeetOptions struct {
 	GuestName             string
@@ -127,6 +136,20 @@ type MeetOptions struct {
 	JoinTimeoutSeconds    int
 	PresentTimeoutSeconds int
 	AdmitWaitSeconds      int
+	// JoinEgresses, when non-empty, races the join across one Chromium
+	// per egress (first into the meeting wins, losers closed at once).
+	// Empty keeps the historical single-browser join.
+	JoinEgresses []JoinEgress
+	// JoinParallel caps concurrent race candidates; 0 defaults to 3.
+	// Available memory may cap it further (see joinrace.go).
+	JoinParallel int
+	// JoinStagger spaces candidate launches; negative keeps the 3s
+	// default, zero launches every candidate immediately.
+	JoinStagger time.Duration
+	// JoinCandidateMemoryMB / JoinMemoryReserveMB feed the memory cap;
+	// zero keeps the measured defaults (550 / 400 MiB).
+	JoinCandidateMemoryMB int
+	JoinMemoryReserveMB   int
 }
 
 // Logger is the minimal logging surface the engine needs.
@@ -302,6 +325,15 @@ type Manager struct {
 	// applyPersistentProfile). Guarded by mu together with the sessions map;
 	// Start sets it before the session goroutine runs so the launch sees it.
 	profileOwnerKey string
+
+	// egressOverride records the runtime egress override (Settings ->
+	// Egress) exactly as SetEgressOverride last received it, guarded by
+	// mu. The join race consults it: an operator who explicitly picked
+	// an egress in the bot must not have that choice silently replaced
+	// by the configured race list (see joinRacePlan).
+	egressOverride        string
+	egressOverrideSet     bool
+	egressOverrideMeetVia bool
 }
 
 // warmBrowser holds a pre-launched, idle browser waiting for a session.
@@ -756,6 +788,9 @@ func (m *Manager) SetEgressOverride(proxy string, meetViaProxy bool) {
 	defer m.mu.Unlock()
 	m.browserCfg.Proxy = proxy
 	m.browserCfg.MeetViaProxy = meetViaProxy
+	m.egressOverride = proxy
+	m.egressOverrideSet = proxy != ""
+	m.egressOverrideMeetVia = meetViaProxy
 	if proxy == "" {
 		m.log.Infof("[PIPELINE:browser] egress override cleared: the configured browser.proxy applies again (meet_via_proxy=%t)", meetViaProxy)
 		return
@@ -922,6 +957,13 @@ func (m *Manager) applyPersistentProfile(opts *launchOptions) {
 // consumed by the next acquireWarmBrowser() call; if warm-up is disabled or
 // a warm browser is already waiting, this is a no-op.
 func (m *Manager) WarmUp() error {
+	// With a join race configured the warm browser is never consumed —
+	// every candidate launches its own Chromium on its own egress — so
+	// keeping one idle only holds ~a candidate's worth of RAM hostage
+	// against the race's memory cap. Skip it entirely.
+	if len(m.meetCfg.JoinEgresses) > 0 {
+		return nil
+	}
 	m.warmMu.Lock()
 	defer m.warmMu.Unlock()
 	if m.warm != nil {

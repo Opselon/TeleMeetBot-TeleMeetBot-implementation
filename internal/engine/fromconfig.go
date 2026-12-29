@@ -3,6 +3,7 @@ package engine
 import (
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Opselon/TeleMeetBot/internal/config"
 )
@@ -135,6 +136,21 @@ func FromConfig(c *config.Config) (BrowserConfig, MediaOptions, MeetOptions) {
 		JoinTimeoutSeconds:    c.Meet.JoinTimeoutSeconds,
 		PresentTimeoutSeconds: c.Meet.PresentTimeoutSeconds,
 		AdmitWaitSeconds:      c.Meet.AdmitWaitSeconds,
+		JoinParallel:          c.Meet.JoinParallel,
+		// Negative stagger = "unset, use the engine default"; an
+		// explicit join_stagger_seconds: 0 means launch all at once.
+		JoinStagger:           -1,
+		JoinCandidateMemoryMB: c.Meet.JoinCandidateMemoryMB,
+		JoinMemoryReserveMB:   c.Meet.JoinMemoryReserveMB,
+	}
+	for _, e := range c.Meet.JoinEgresses {
+		meet.JoinEgresses = append(meet.JoinEgresses, JoinEgress{
+			Name:  strings.TrimSpace(e.Name),
+			Proxy: strings.TrimSpace(e.Proxy),
+		})
+	}
+	if c.Meet.JoinStaggerSeconds != nil {
+		meet.JoinStagger = time.Duration(*c.Meet.JoinStaggerSeconds) * time.Second
 	}
 	return b, m, meet
 }

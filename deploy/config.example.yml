@@ -69,6 +69,18 @@ meet:
   join_timeout_seconds: 120
   present_timeout_seconds: 45
   admit_wait_seconds: 300
+  # Parallel join race (optional): Google's guest acceptance is per-exit-IP
+  # intermittent, so race one Chromium per egress — first into the meeting
+  # wins, losers close immediately, media tab opens only in the winner.
+  # Entries past join_parallel are fallbacks. Empty/absent = single-browser
+  # join on browser.proxy, exactly as before.
+  # join_egresses:
+  #   - {name: FR, proxy: "socks5://172.17.0.1:40001"}
+  #   - {name: DE, proxy: "socks5://172.17.0.1:40002"}
+  #   - {name: NL, proxy: "socks5://172.17.0.1:40003"}
+  #   - {name: GB, proxy: "socks5://172.17.0.1:40004"}
+  # join_parallel: 3                # max concurrent candidates (memory-capped too)
+  # join_stagger_seconds: 3         # launch spacing; 0 = all at once
 
 limits:
   max_sessions: 2

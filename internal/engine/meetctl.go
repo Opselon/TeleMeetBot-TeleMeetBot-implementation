@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -270,7 +271,14 @@ const verifyInMeetingJS = `() => {
 // names which participant-grade signal(s) agreed, and "no participant-grade
 // signal" means the claim is not confirmed.
 func (s *Session) verifyInMeeting() (bool, string) {
-	meet := s.meetTab()
+	return s.verifyInMeetingOn(s.meetTab())
+}
+
+// verifyInMeetingOn is verifyInMeeting against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) verifyInMeetingOn(meet *rod.Page) (bool, string) {
 	if meet == nil {
 		return false, "no meet tab"
 	}
@@ -382,7 +390,14 @@ func blockedEntryKind(detail string) string {
 // answer is "not a gate": when in doubt the bot keeps trying as a guest
 // rather than declaring a Google account required.
 func (s *Session) meetSignInGate() bool {
-	meet := s.meetTab()
+	return s.meetSignInGateOn(s.meetTab())
+}
+
+// meetSignInGateOn is meetSignInGate against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) meetSignInGateOn(meet *rod.Page) bool {
 	if meet == nil {
 		return false
 	}
@@ -403,7 +418,14 @@ func (s *Session) meetSignInGate() bool {
 // meetStage inspects the Meet page and classifies where the bot is.
 // Stages: meeting, lobby, prejoin, blocked, login, unknown.
 func (s *Session) meetStage() (string, string) {
-	meet := s.meetTab()
+	return s.meetStageOn(s.meetTab())
+}
+
+// meetStageOn is meetStage against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) meetStageOn(meet *rod.Page) (string, string) {
 	if meet == nil {
 		return "unknown", "no page"
 	}
@@ -426,7 +448,14 @@ func (s *Session) meetStage() (string, string) {
 // meetStage: a destroyed execution context (Meet navigating mid-wait) is just
 // an observation that the page moved on.
 func (s *Session) meetStageWait(maxWait time.Duration) (string, string) {
-	meet := s.meetTab()
+	return s.meetStageWaitOn(s.meetTab(), maxWait)
+}
+
+// meetStageWaitOn is meetStageWait against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) meetStageWaitOn(meet *rod.Page, maxWait time.Duration) (string, string) {
 	if meet == nil {
 		return "unknown", "no page"
 	}
@@ -461,7 +490,14 @@ func (s *Session) fillGuestName() bool {
 // is a failure, not a "filled" — Meet only enables Join once the field
 // actually holds a name.
 func (s *Session) fillGuestNameDetailed() (filled bool, nameFieldPresent bool) {
-	meet := s.meetTab()
+	return s.fillGuestNameDetailedOn(s.meetTab())
+}
+
+// fillGuestNameDetailedOn is fillGuestNameDetailed against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) fillGuestNameDetailedOn(meet *rod.Page) (filled bool, nameFieldPresent bool) {
 	if meet == nil {
 		s.log.Debugf("[PIPELINE:meet] session %s: fillGuestName skipped: meetTab is nil", s.ID)
 		return false, false
@@ -532,7 +568,14 @@ func (s *Session) fillGuestNameDetailed() (filled bool, nameFieldPresent bool) {
 
 // clickJoin clicks "Join now" / "Ask to join" on the prejoin screen.
 func (s *Session) clickJoin() (bool, string) {
-	meet := s.meetTab()
+	return s.clickJoinOn(s.meetTab())
+}
+
+// clickJoinOn is clickJoin against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) clickJoinOn(meet *rod.Page) (bool, string) {
 	if meet == nil {
 		s.log.Debugf("[PIPELINE:meet] session %s: clickJoin skipped: meetTab is nil", s.ID)
 		return false, ""
@@ -575,7 +618,14 @@ func (s *Session) clickJoin() (bool, string) {
 // — the nudge is already gone — so calling it on every botcheck observation
 // is harmless.
 func (s *Session) clickGotIt() bool {
-	meet := s.meetTab()
+	return s.clickGotItOn(s.meetTab())
+}
+
+// clickGotItOn is clickGotIt against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) clickGotItOn(meet *rod.Page) bool {
 	if meet == nil {
 		return false
 	}
@@ -583,7 +633,7 @@ func (s *Session) clickGotIt() bool {
 	// live 2026-12-23, session s-0f7b8964: the media tab was foreground
 	// and every "Continue as guest" click was swallowed). Bring the Meet
 	// tab to the front before clicking, like the prejoin entry does.
-	s.activateMeetTab()
+	s.activateMeetTabOn(meet)
 	res, err := meet.Timeout(4 * time.Second).Eval(`() => {
   const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
   const els = Array.from(document.querySelectorAll('button, [role=button], div[role=button]'));
@@ -620,7 +670,14 @@ func (s *Session) clickGotIt() bool {
 // Never fill the guest name or click Join while the dialog is present:
 // Google ignores a Join click made before guest identity is established.
 func (s *Session) clickContinueAsGuest() bool {
-	meet := s.meetTab()
+	return s.clickContinueAsGuestOn(s.meetTab())
+}
+
+// clickContinueAsGuestOn is clickContinueAsGuest against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) clickContinueAsGuestOn(meet *rod.Page) bool {
 	if meet == nil {
 		return false
 	}
@@ -630,7 +687,7 @@ func (s *Session) clickContinueAsGuest() bool {
 	// had no effect; the same click dismissed the dialog the moment the
 	// Meet tab was brought to the front). Activate before clicking,
 	// like the prejoin and botcheck entries already do.
-	s.activateMeetTab()
+	s.activateMeetTabOn(meet)
 	res, err := meet.Timeout(4 * time.Second).Eval(`() => {
   const norm = x => (x || "").replace(/\s+/g, " ").trim().toLowerCase();
   const els = Array.from(document.querySelectorAll('button, [role=button], div[role=button]'));
@@ -665,7 +722,14 @@ func (s *Session) clickContinueAsGuest() bool {
 // clicking it is impossible (clickJoin skips disabled buttons) and the loop
 // must say so instead of spinning silently.
 func (s *Session) joinNowEnabled() (present bool, enabled bool) {
-	meet := s.meetTab()
+	return s.joinNowEnabledOn(s.meetTab())
+}
+
+// joinNowEnabledOn is joinNowEnabled against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) joinNowEnabledOn(meet *rod.Page) (present bool, enabled bool) {
 	if meet == nil {
 		return false, false
 	}
@@ -698,7 +762,14 @@ func (s *Session) joinNowEnabled() (present bool, enabled bool) {
 // mutePrejoinDevices turns off camera and microphone on the prejoin screen,
 // ensuring the bot does not join Google Meet with an active green fake-camera.
 func (s *Session) mutePrejoinDevices() {
-	meet := s.meetTab()
+	s.mutePrejoinDevicesOn(s.meetTab())
+}
+
+// mutePrejoinDevicesOn is mutePrejoinDevices against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) mutePrejoinDevicesOn(meet *rod.Page) {
 	if meet == nil {
 		return
 	}
@@ -732,7 +803,14 @@ func (s *Session) mutePrejoinDevices() {
 
 // turnOffMeetingCamera turns off the camera inside the meeting call.
 func (s *Session) turnOffMeetingCamera() {
-	meet := s.meetTab()
+	s.turnOffMeetingCameraOn(s.meetTab())
+}
+
+// turnOffMeetingCameraOn is turnOffMeetingCamera against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) turnOffMeetingCameraOn(meet *rod.Page) {
 	if meet == nil {
 		return
 	}
@@ -957,7 +1035,14 @@ func (s *Session) clickMoreOptionsShareItem() (bool, string) {
 // the stage name alone does not say which interstitial variant Google
 // served, or whether a "Got it" nudge or a join button was present at all.
 func (s *Session) dumpBotcheckDiagnostic() string {
-	meet := s.meetTab()
+	return s.dumpBotcheckDiagnosticOn(s.meetTab())
+}
+
+// dumpBotcheckDiagnosticOn is dumpBotcheckDiagnostic against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) dumpBotcheckDiagnosticOn(meet *rod.Page) string {
 	if meet == nil {
 		return "no meet tab"
 	}
@@ -986,7 +1071,14 @@ func (s *Session) dumpBotcheckDiagnostic() string {
 // every prejoin entry, and the botcheck case activates it on every
 // observation. It is a no-op when the tab is already frontmost.
 func (s *Session) activateMeetTab() {
-	meet := s.meetTab()
+	s.activateMeetTabOn(s.meetTab())
+}
+
+// activateMeetTabOn is activateMeetTab against an explicit Meet page — the join
+// race drives one page per candidate browser, so the join loop
+// cannot go through s.meetPage (that is only the winner, and
+// only after admission).
+func (s *Session) activateMeetTabOn(meet *rod.Page) {
 	if meet == nil {
 		return
 	}

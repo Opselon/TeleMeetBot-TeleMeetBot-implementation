@@ -307,6 +307,19 @@ Practical guidance:
   bot, is the memory consumer. Give the container a generous `/dev/shm`
   (`shm_size: "1gb"`).
 - `logging.level: debug` writes a line per pipeline step; use `info` in production.
+- **Parallel join race (`meet.join_egresses`)** trades RAM for join
+  reliability: Google's guest acceptance is per-exit-IP intermittent, so the
+  join stage races one Chromium per listed egress (own profile, own proxy,
+  same guest name) and the first into the meeting wins — losers close
+  immediately, the media tab opens only in the winner, and the download leg
+  still runs in parallel. One headful 1920x1080 prejoin candidate measured
+  ~520 MiB PSS on the production host, so concurrency is memory-capped
+  (default budget 550 MiB/candidate + 400 MiB reserve) on top of
+  `meet.join_parallel` (default 3, staggered 3 s apart); extra egresses are
+  fallbacks that launch only when a candidate fails terminally. The race
+  shares the single join's total budget (`join_timeout_seconds` +
+  `admit_wait_seconds`), never longer. Absent config = the historical
+  single-browser join.
 
 ## Configuration reference
 
@@ -355,6 +368,12 @@ meet:
   join_timeout_seconds: 120
   present_timeout_seconds: 45
   admit_wait_seconds: 300             # how long we wait for organizer admission
+  # join_egresses:                    # optional parallel join race (see below)
+  #   - {name: FR, proxy: "socks5://172.17.0.1:40001"}
+  #   - {name: DE, proxy: "socks5://172.17.0.1:40002"}
+  #   - {name: NL, proxy: "socks5://172.17.0.1:40003"}
+  # join_parallel: 3                  # concurrent candidates (memory-capped)
+  # join_stagger_seconds: 3
 
 limits:
   max_sessions: 2
