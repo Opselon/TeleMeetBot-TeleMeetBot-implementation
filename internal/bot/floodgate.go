@@ -2,6 +2,7 @@ package bot
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -114,8 +115,12 @@ func (g *floodGate) Send(chatID int64, text string, kb *tgbotapi.InlineKeyboardM
 		return 0, errFloodBlocked
 	}
 	id, err := g.inner.Send(chatID, text, kb)
-	if err != nil {
-		g.note429(chatID, err)
+	if err != nil && g.note429(chatID, err) {
+		// The call that first receives Telegram's 429 is queueable too:
+		// callers key deferred delivery off errFloodBlocked, so wrap the
+		// original error instead of returning it bare (a terminal card
+		// edit that itself trips the limit must still be queued).
+		return id, fmt.Errorf("%w: %w", errFloodBlocked, err)
 	}
 	return id, err
 }
@@ -126,8 +131,8 @@ func (g *floodGate) Edit(chatID int64, messageID int, text string, kb *tgbotapi.
 		return errFloodBlocked
 	}
 	err := g.inner.Edit(chatID, messageID, text, kb)
-	if err != nil {
-		g.note429(chatID, err)
+	if err != nil && g.note429(chatID, err) {
+		return fmt.Errorf("%w: %w", errFloodBlocked, err)
 	}
 	return err
 }
@@ -162,10 +167,10 @@ func (g *floodGate) FileDirectURL(filePath string) string {
 // gate stays quiet while blocked, so a blocked chat cannot turn the gate
 // into a log flood. An already-blocked chat only ever extends its window,
 // never shortens it.
-func (g *floodGate) note429(chatID int64, err error) {
+func (g *floodGate) note429(chatID int64, err error) bool {
 	secs, ok := retryAfterSeconds(err)
 	if !ok {
-		return
+		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -174,10 +179,11 @@ func (g *floodGate) note429(chatID int64, err error) {
 		if until.After(prev) {
 			g.blockedUntil[chatID] = until
 		}
-		return
+		return true
 	}
 	g.blockedUntil[chatID] = until
 	g.log.Warnf("[PIPELINE:bot] telegram flood control: chat %d blocked for %ds (429 retry_after); outgoing messages paused until the window expires", chatID, secs)
+	return true
 }
 
 // retryAfterSeconds extracts the wait from a Telegram 429 error. The typed

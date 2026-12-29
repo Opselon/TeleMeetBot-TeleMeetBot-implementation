@@ -383,3 +383,45 @@ func TestNotifySessionFinalDeliveredAfterFloodWindow(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestNotifySessionFinalQueuedOnFirst429 is the Codex P2 regression: when
+// the terminal card edit itself is the call that first receives Telegram's
+// 429, the gate must surface it as flood-blocked so notifySession queues
+// the final state instead of dropping it and leaving the card stale.
+func TestNotifySessionFinalQueuedOnFirst429(t *testing.T) {
+	inner := &scriptedAPI{failOnce: map[string]int{"edit": 1}, editErr: typed429(1)}
+	b := &Bot{
+		api:             newFloodGate(inner, noopLogger{}, time.Now),
+		log:             noopLogger{},
+		cards:           map[string]*cardRef{},
+		sessionChats:    map[string]int64{"s-10": 7},
+		flows:           map[int64]*flow{},
+		menus:           map[int64]int{},
+		floodRetryDelay: 1100 * time.Millisecond,
+	}
+	b.cards["s-10"] = &cardRef{chat: 7, msg: 100, text: "live card"}
+
+	b.notifySession(engine.SessionID("s-10"), "final card", true)
+
+	b.mu.Lock()
+	queued := len(b.pendingDeliveries)
+	b.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("pending deliveries = %d, want 1 (first-429 final state queued, not dropped)", queued)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_, edits := inner.counts()
+		b.mu.Lock()
+		remaining := len(b.pendingDeliveries)
+		b.mu.Unlock()
+		if edits >= 2 && remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("final state never delivered after first 429: edits=%d pending=%d", edits, remaining)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
