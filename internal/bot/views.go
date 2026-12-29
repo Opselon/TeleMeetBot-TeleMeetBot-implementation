@@ -242,7 +242,7 @@ func joinRaceLine(st engine.Status) string {
 		switch c.State {
 		case "joined":
 			icon = "✅"
-		case "blocked", "botcheck":
+		case "blocked", "blocked (retry later)", "botcheck":
 			icon = "⛔"
 		case "lobby":
 			icon = "🛎"

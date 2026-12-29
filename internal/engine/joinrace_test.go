@@ -447,3 +447,128 @@ func TestFromConfigJoinRaceMapping(t *testing.T) {
 		t.Fatalf("unset stagger = %v, want negative sentinel", meet.JoinStagger)
 	}
 }
+
+// Rotation (s-147e0c79): parallel=2, four egresses. FR+DE yield blocked,
+// NL+GB must launch (never starve), and FR is revisited in round 2 where
+// it joins.
+func TestJoinRaceRotationAllEgressesAndRevisit(t *testing.T) {
+	s, cancel := raceTestSession(t, MeetOptions{JoinStagger: 0, JoinParallel: 2})
+	defer cancel()
+	closed := make([]atomic.Bool, 4)
+	var mu sync.Mutex
+	var launched []string
+	rounds := map[string]int{}
+	s.joinRaceCandidateRun = fakeCandidate(&closed, func(r *joinRace, c *joinCandidate) error {
+		mu.Lock()
+		launched = append(launched, c.egress.Name)
+		rounds[c.egress.Name]++
+		round := rounds[c.egress.Name]
+		mu.Unlock()
+		r.s.incJoinCandidateAttempts(c.idx)
+		if c.egress.Name == "FR" && round == 2 {
+			if !r.claimCandidate(c.idx, c) {
+				return errJoinRaceLost
+			}
+			return nil
+		}
+		// Blocked: yield the slot for rotation.
+		return errJoinCandidateYield
+	})
+	if err := s.runJoinRace(raceEgresses("FR", "DE", "NL", "GB")); err != nil {
+		t.Fatalf("rotation race: %v", err)
+	}
+	if s.joinWinner != "FR" {
+		t.Fatalf("winner = %q, want FR in round 2", s.joinWinner)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	seen := map[string]bool{}
+	for _, n := range launched {
+		seen[n] = true
+	}
+	for _, n := range []string{"FR", "DE", "NL", "GB"} {
+		if !seen[n] {
+			t.Fatalf("egress %s never launched; launched=%v", n, launched)
+		}
+	}
+	if rounds["FR"] != 2 {
+		t.Fatalf("FR rounds = %d, want revisit; launched=%v", rounds["FR"], launched)
+	}
+	if closed[0].Load() {
+		// Round-1 FR browser closed on yield; round-2 winner stays open.
+		// fakeCandidate shares the bool per egress, so just check others.
+		t.Log("FR closed flag set by round-1 yield (expected with shared fake)")
+	}
+	for i := 1; i < 4; i++ {
+		if !closed[i].Load() {
+			t.Fatalf("candidate %d not closed", i)
+		}
+	}
+}
+
+// All egresses blocked through rotation: aggregate names every egress
+// with attempts and rounds, none "not launched".
+func TestJoinRaceRotationAllBlockedSummary(t *testing.T) {
+	s, cancel := raceTestSession(t, MeetOptions{JoinStagger: 0, JoinParallel: 2})
+	defer cancel()
+	closed := make([]atomic.Bool, 4)
+	var mu sync.Mutex
+	rounds := map[string]int{}
+	s.joinRaceCandidateRun = fakeCandidate(&closed, func(r *joinRace, c *joinCandidate) error {
+		mu.Lock()
+		rounds[c.egress.Name]++
+		round := rounds[c.egress.Name]
+		mu.Unlock()
+		r.s.incJoinCandidateAttempts(c.idx)
+		r.s.incJoinCandidateAttempts(c.idx)
+		r.s.incJoinCandidateAttempts(c.idx)
+		if round == 1 {
+			return errJoinCandidateYield
+		}
+		return fmt.Errorf("timed out waiting for the meeting to accept guests")
+	})
+	err := s.runJoinRace(raceEgresses("FR", "DE", "NL", "GB"))
+	if err == nil {
+		t.Fatal("all-blocked rotation succeeded")
+	}
+	for _, want := range []string{"FR:", "DE:", "NL:", "GB:", "re-entry attempts", "2 rounds"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("aggregate missing %q: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "not launched") {
+		t.Fatalf("egress starved unlaunched: %v", err)
+	}
+}
+
+// Race budget floor: deadline at least admitWait from start so a long
+// parallel download cannot outlive the join patience.
+func TestJoinRaceBudgetFloor(t *testing.T) {
+	start := time.Now()
+	b := newJoinRaceBudget(MeetOptions{JoinTimeoutSeconds: 120, AdmitWaitSeconds: 300}, start)
+	if !b.deadlineTime().Equal(start.Add(300 * time.Second)) {
+		t.Fatalf("race deadline = %v, want start+300s", b.deadlineTime())
+	}
+	b.extendWaitForHost()
+	if b.deadlineTime().Before(start.Add(300 * time.Second)) {
+		t.Fatalf("host extension shrank deadline: %v", b.deadlineTime())
+	}
+}
+
+// shouldYieldFor: only when another egress is queued.
+func TestJoinRaceShouldYieldOnlyWithQueue(t *testing.T) {
+	s, cancel := raceTestSession(t, MeetOptions{JoinStagger: 0})
+	defer cancel()
+	egresses := raceEgresses("FR", "DE", "NL")
+	s.initJoinRaceStatus(egresses)
+	r := &joinRace{s: s, egresses: egresses, changed: make(chan struct{}, 1),
+		budget: newJoinRaceBudget(MeetOptions{JoinTimeoutSeconds: 120, AdmitWaitSeconds: 300}, time.Now())}
+	r.winner.Store(-1)
+	if r.shouldYieldFor(0) {
+		t.Fatal("yield with empty queue")
+	}
+	r.queue = []int{2}
+	if !r.shouldYieldFor(0) {
+		t.Fatal("no yield with queued egress")
+	}
+}

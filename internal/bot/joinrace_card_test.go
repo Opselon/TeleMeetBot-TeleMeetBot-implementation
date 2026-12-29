@@ -34,3 +34,21 @@ func TestJoinRaceCardLine(t *testing.T) {
 		t.Fatalf("legacy joinRaceLine = %q", line)
 	}
 }
+
+func TestJoinRaceCardRotationLine(t *testing.T) {
+	st := engine.Status{
+		ID: "s-race", State: engine.StateWaitingForAdmission,
+		JoinRace: []engine.JoinCandidateStatus{
+			{Name: "FR", State: "blocked (retry later)", Attempts: 3},
+			{Name: "DE", State: "blocked"},
+			{Name: "NL", State: "trying"},
+			{Name: "GB", State: "queued"},
+		},
+	}
+	card := sessionCardText(st)
+	for _, want := range []string{"⛔ FR blocked (retry later)", "NL trying", "GB queued"} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("card missing %q:\n%s", want, card)
+		}
+	}
+}
