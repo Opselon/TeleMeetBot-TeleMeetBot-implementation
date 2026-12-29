@@ -2106,6 +2106,23 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 	var lastStage string
 	lastWaitNote := time.Time{}
 	reloadCount := 0
+	// Rotation: continuous blocked/login-bounce time for this candidate.
+	var blockedSince time.Time
+	yieldNow := func() bool {
+		if j.shouldYield == nil || !j.shouldYield() {
+			return false
+		}
+		attempts := j.yieldAttempts
+		if attempts <= 0 {
+			attempts = joinRaceYieldAttempts
+		}
+		after := j.yieldAfter
+		if after <= 0 {
+			after = joinRaceYieldAfter
+		}
+		return reloadCount >= attempts ||
+			(!blockedSince.IsZero() && time.Since(blockedSince) >= after)
+	}
 
 	// Prejoin click bookkeeping. A click is confirmed the moment the page
 	// leaves the prejoin stage — ANY decisive stage (meeting, lobby, blocked)
@@ -2255,6 +2272,9 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 			signinSince = time.Time{}
 			signinClicks = 0
 		}
+		if stage != "blocked" && stage != "login" {
+			blockedSince = time.Time{}
+		}
 		switch stage {
 		case "meeting", "lobby", "blocked", "login", "prejoin", "signin-dialog":
 			botcheckOnly = false
@@ -2363,6 +2383,13 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 			} else {
 				j.report(StateWaitingForAdmission, "[4/6] Google won't let guests in yet — waiting for the host gate to lift")
 			}
+			if blockedSince.IsZero() {
+				blockedSince = time.Now()
+			}
+			if yieldNow() {
+				log.Infof("[PIPELINE:meet] session %s: guest-blocked after %d re-entry attempts / %s blocked; yielding slot for join-race rotation", s.ID, reloadCount, time.Since(blockedSince).Round(time.Second))
+				return errJoinCandidateYield
+			}
 			// The blocked page also bounces back to Meet's home screen
 			// after ~60 s, so re-request entry on a bounded cadence
 			// until the gate lifts. The card keeps a stable detail string (no
@@ -2413,6 +2440,13 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 			resetClick()
 			extendWaitForHost()
 			j.report(StateWaitingForAdmission, "[4/6] Meeting sent us back to the sign-in screen: re-entering as a guest…")
+			if blockedSince.IsZero() {
+				blockedSince = time.Now()
+			}
+			if yieldNow() {
+				log.Infof("[PIPELINE:meet] session %s: sign-in bounce after %d re-entry attempts; yielding slot for join-race rotation", s.ID, reloadCount)
+				return errJoinCandidateYield
+			}
 			interval := currentReloadWait
 			if time.Since(j.lastLoad) >= interval {
 				reloadCount++
@@ -2470,6 +2504,10 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 			}
 			s.activateMeetTabOn(j.page)
 			j.report(StateWaitingForAdmission, "[4/6] Google is checking the browser — waiting for verification to clear…")
+			if j.shouldYield != nil && j.shouldYield() && time.Since(botcheckSince) >= joinRaceYieldAfter {
+				log.Infof("[PIPELINE:meet] session %s: browser verification unresolved %s; yielding slot for join-race rotation", s.ID, time.Since(botcheckSince).Round(time.Second))
+				return errJoinCandidateYield
+			}
 			if waited := time.Since(botcheckSince); waited >= botcheckPatience {
 				if botcheckReloads < botcheckMaxReloads {
 					botcheckReloads++

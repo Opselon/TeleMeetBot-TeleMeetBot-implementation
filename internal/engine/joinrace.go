@@ -34,13 +34,21 @@ import (
 // multiply RAM and duplicate the share); the download leg is unchanged and
 // still runs in parallel with the race.
 //
-// Candidates share ONE join budget: the deadline is join_timeout_seconds
-// from the race start, extended once to admit_wait_seconds past the first
-// host wait any candidate observes — the same effective ~5 minutes the
-// single-browser join had, never longer. Blocked candidates keep the
-// existing re-entry pacing inside that budget; entries past the
-// concurrency cap are fallbacks that launch only when a running candidate
-// fails terminally and budget remains.
+// Candidates share ONE join budget: the deadline is at least
+// admit_wait_seconds from the race start (so the race never gives up
+// while the parallel download leg is still inside its patience — live
+// failure s-147e0c79: a 161s download outlived a 2m join budget),
+// extended once to admit_wait_seconds past the first host wait any
+// candidate observes.
+//
+// Slot rotation (s-147e0c79): with parallel=2 and four egresses, FR+DE
+// held both slots guest-blocked for the whole budget and NL/GB never
+// launched. A blocked candidate therefore YIELDS its slot after a few
+// re-entry attempts (or ~45s blocked) whenever another egress is
+// queued: its browser closes, the next egress launches, and the yielded
+// egress rejoins the back of the queue for a later round. The race
+// cycles through ALL configured egresses, revisiting earlier ones,
+// while budget remains — no egress starves unlaunched.
 //
 // Concurrency is capped by available memory as well as configuration: one
 // headful Meet prejoin Chromium measured ~520 MiB PSS on the production
@@ -75,6 +83,8 @@ const (
 	joinCandFailed    = "failed"
 	joinCandClosed    = "closed"
 	joinCandSkipped   = "skipped"
+	// joinCandRetry is a yielded candidate waiting for its next round.
+	joinCandRetry = "blocked (retry later)"
 )
 
 // errJoinRaceLost ends a candidate that reached the meeting after another
@@ -82,6 +92,10 @@ const (
 // coordinator closes that browser immediately so the duplicate participant
 // exists for the shortest possible moment.
 var errJoinRaceLost = errors.New("join race lost to another egress")
+
+// errJoinCandidateYield ends a blocked candidate that is rotating out so
+// a queued egress can use its slot. Never a session error.
+var errJoinCandidateYield = errors.New("join candidate yielded its slot for rotation")
 
 const (
 	defaultJoinParallel          = 3
@@ -97,6 +111,15 @@ const (
 	// closes run in parallel and each is internally bounded (10s CDP
 	// close, then kill), so this is a backstop, not the expected wait.
 	joinRaceLoserWait = 20 * time.Second
+	// joinRaceYieldAttempts: blocked re-entry reloads after which a
+	// candidate yields its slot to a queued egress.
+	joinRaceYieldAttempts = 3
+	// joinRaceYieldAfter: continuous blocked time after which a
+	// candidate yields even with fewer reloads.
+	joinRaceYieldAfter = 45 * time.Second
+	// joinRaceRetryCooldown paces relaunch of a candidate that failed
+	// non-terminally (launch error, botcheck) so rotation cannot hot-loop.
+	joinRaceRetryCooldown = 20 * time.Second
 )
 
 // joinBudget is the shared join deadline every candidate races against.
@@ -130,6 +153,17 @@ func newJoinBudget(meet MeetOptions, started time.Time) *joinBudget {
 // the shared deadline to admitWait past it, exactly as the single-browser
 // loop extended its own deadline. Later host waits never extend it again:
 // the race's total patience is the single join's, not per-candidate.
+// newJoinRaceBudget floors the race deadline at admitWait from start:
+// the download leg runs in parallel and may legitimately take minutes;
+// the race must not surrender before that patience expires.
+func newJoinRaceBudget(meet MeetOptions, started time.Time) *joinBudget {
+	b := newJoinBudget(meet, started)
+	if d := started.Add(b.admitWait); d.After(b.deadline) {
+		b.deadline = d
+	}
+	return b
+}
+
 func (b *joinBudget) extendWaitForHost() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -180,7 +214,13 @@ type meetJoiner struct {
 	claimWin func() bool
 	// onReenter counts re-entry reloads for the candidate status.
 	onReenter func()
-	claimed   bool
+	// shouldYield reports whether a queued egress is waiting for this
+	// candidate's slot (rotation). Nil on the legacy path: never yields.
+	shouldYield func() bool
+	// yieldAttempts/yieldAfter bound blocked time before rotation.
+	yieldAttempts int
+	yieldAfter    time.Duration
+	claimed       bool
 }
 
 func (j *meetJoiner) logger() Logger {
@@ -403,21 +443,45 @@ type joinRace struct {
 	concurrency int
 	stagger     time.Duration
 
-	winner  atomic.Int32
-	mu      sync.Mutex
-	cands   []*joinCandidate
-	nextIdx int
-	active  int
-	changed chan struct{}
+	winner     atomic.Int32
+	mu         sync.Mutex
+	cands      []*joinCandidate
+	queue      []int // egress indices waiting for a slot, FIFO
+	active     int
+	changed    chan struct{}
+	winnerCand *joinCandidate
+	lastErr    map[int]error
+	terminal   map[int]bool
+	launched   map[int]int
+	notBefore  map[int]time.Time
+	// yieldAttempts/yieldAfter are fields so tests can shrink them.
+	yieldAttempts int
+	yieldAfter    time.Duration
 }
 
 // claim atomically records the winner. The first caller wins; every other
 // candidate is cancelled and its browser closed immediately, in parallel,
 // so a loser that was admitted a moment later is removed at once.
 func (r *joinRace) claim(idx int) bool {
+	r.mu.Lock()
+	var cand *joinCandidate
+	for i := len(r.cands) - 1; i >= 0; i-- {
+		if r.cands[i].idx == idx {
+			cand = r.cands[i]
+			break
+		}
+	}
+	r.mu.Unlock()
+	return r.claimCandidate(idx, cand)
+}
+
+func (r *joinRace) claimCandidate(idx int, cand *joinCandidate) bool {
 	if !r.winner.CompareAndSwap(-1, int32(idx)) {
 		return false
 	}
+	r.mu.Lock()
+	r.winnerCand = cand
+	r.mu.Unlock()
 	r.s.log.Infof("[PIPELINE:meet] session %s: join race won by %s; closing the other candidate(s) immediately", r.s.ID, r.egresses[idx].Name)
 	r.s.setJoinCandidate(idx, joinCandJoined, "joined the meeting")
 	r.mu.Lock()
@@ -441,6 +505,39 @@ func (r *joinRace) notify() {
 	}
 }
 
+// shouldYieldFor reports whether egress idx should rotate out: another
+// egress is queued and enough budget remains to launch it.
+func (r *joinRace) shouldYieldFor(idx int) bool {
+	if r.winner.Load() >= 0 || r.s.ctx.Err() != nil {
+		return false
+	}
+	r.mu.Lock()
+	queued := len(r.queue)
+	r.mu.Unlock()
+	return queued > 0 && r.budget.remaining() > joinRaceFallbackMinBudget
+}
+
+// joinErrTerminal classifies errors no other egress or later round can
+// fix (the meeting itself refuses guests / demands sign-in). Everything
+// else (launch failure, botcheck, blocked yield) rotates.
+func joinErrTerminal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, frag := range []string{
+		"refuses guest entry", "cannot join this meeting",
+		"only allows signed-in", "cookies were rejected",
+		"sign-in dialog would not dismiss",
+		"never offered a clickable Join", "ignored every Join click",
+	} {
+		if strings.Contains(msg, frag) {
+			return true
+		}
+	}
+	return false
+}
+
 // startCandidate launches one candidate goroutine after delay (stagger).
 func (r *joinRace) startCandidate(idx int, delay time.Duration) {
 	ctx, cancel := context.WithCancel(r.s.ctx)
@@ -454,6 +551,10 @@ func (r *joinRace) startCandidate(idx int, delay time.Duration) {
 	r.mu.Lock()
 	r.cands = append(r.cands, c)
 	r.active++
+	if r.launched == nil {
+		r.launched = map[int]int{}
+	}
+	r.launched[idx]++
 	r.mu.Unlock()
 
 	go func() {
@@ -490,17 +591,39 @@ func (r *joinRace) startCandidate(idx int, delay time.Duration) {
 		c.joined = err == nil && r.winner.Load() == int32(idx)
 		c.mu.Unlock()
 		if !c.joined {
-			// Loser/failed candidate: its browser and profile die here
-			// at the latest (the win claim usually closed it already).
+			// Loser/failed/yielded candidate: its browser and profile
+			// die here at the latest (the win claim usually closed it).
 			c.closeBrowser()
+			switch {
+			case errors.Is(err, errJoinCandidateYield):
+				// Rotation: back of the queue for a later round.
+				r.mu.Lock()
+				r.queue = append(r.queue, idx)
+				r.mu.Unlock()
+				r.s.setJoinCandidate(idx, joinCandRetry, "blocked — yielded slot, will retry in a later round")
+				r.s.log.Infof("[PIPELINE:meet] session %s: join race %s yielded its slot (blocked); queued for a later round", r.s.ID, c.egress.Name)
+			case err != nil && r.winner.Load() < 0 && r.s.ctx.Err() == nil && !joinErrTerminal(err) && !strings.Contains(err.Error(), "timed out"):
+				// Retryable failure (launch, botcheck): record, cool
+				// down, requeue behind the egresses not yet tried.
+				r.mu.Lock()
+				r.lastErr[idx] = err
+				r.notBefore[idx] = time.Now().Add(joinRaceRetryCooldown)
+				r.queue = append(r.queue, idx)
+				r.mu.Unlock()
+				r.s.setJoinCandidate(idx, joinCandRetry, candidateErrSummary(err)+" — will retry in a later round")
+			case err != nil && r.winner.Load() < 0 && r.s.ctx.Err() == nil:
+				r.mu.Lock()
+				r.lastErr[idx] = err
+				r.terminal[idx] = true
+				r.mu.Unlock()
+				r.s.setJoinCandidate(idx, joinCandFailed, candidateErrSummary(err))
+			}
 			if errors.Is(err, errJoinRaceLost) {
 				r.s.setJoinCandidate(idx, joinCandClosed, "another egress joined first")
 			} else if err != nil && r.winner.Load() >= 0 {
 				r.s.setJoinCandidate(idx, joinCandClosed, "closed after "+r.egresses[r.winner.Load()].Name+" joined")
 			} else if err != nil && r.s.ctx.Err() != nil {
 				r.s.setJoinCandidate(idx, joinCandClosed, "session stopped")
-			} else if err != nil {
-				r.s.setJoinCandidate(idx, joinCandFailed, candidateErrSummary(err))
 			}
 		}
 	}()
@@ -580,10 +703,13 @@ func (r *joinRace) runCandidate(c *joinCandidate) error {
 		budget:   r.budget,
 		lastLoad: lastLoad,
 		report:   report,
-		claimWin: func() bool { return r.claim(c.idx) },
+		claimWin: func() bool { return r.claimCandidate(c.idx, c) },
 		onReenter: func() {
 			s.incJoinCandidateAttempts(c.idx)
 		},
+		shouldYield:   func() bool { return r.shouldYieldFor(c.idx) },
+		yieldAttempts: r.yieldAttempts,
+		yieldAfter:    r.yieldAfter,
 	}
 	err = s.joinMeetingOn(joiner)
 	c.mu.Lock()
@@ -618,12 +744,14 @@ func (r *joinRace) run() error {
 	if initial > len(r.egresses) {
 		initial = len(r.egresses)
 	}
+	r.mu.Lock()
+	for i := initial; i < len(r.egresses); i++ {
+		r.queue = append(r.queue, i)
+	}
+	r.mu.Unlock()
 	for i := 0; i < initial; i++ {
 		r.startCandidate(i, time.Duration(i)*r.stagger)
 	}
-	r.mu.Lock()
-	r.nextIdx = initial
-	r.mu.Unlock()
 
 	for {
 		if w := r.winner.Load(); w >= 0 {
@@ -633,40 +761,61 @@ func (r *joinRace) run() error {
 			r.teardownAll()
 			return s.ctx.Err()
 		}
-		r.mu.Lock()
-		active, next := r.active, r.nextIdx
-		r.mu.Unlock()
-		if next < len(r.egresses) && active < r.concurrency && r.budget.remaining() > joinRaceFallbackMinBudget && s.ctx.Err() == nil {
-			// A running candidate failed terminally and a fallback
-			// egress is still queued: launch it into the freed slot
-			// while the others keep racing.
-			s.log.Infof("[PIPELINE:meet] session %s: join race fallback %s launching (budget left %s)", s.ID, r.egresses[next].Name, r.budget.remaining().Round(time.Second))
+		// Rotation: fill every free slot from the queue (never-tried
+		// egresses first by FIFO order, yielded ones behind them) while
+		// budget worth launching into remains.
+		launched := false
+		for {
 			r.mu.Lock()
-			r.nextIdx++
+			active := r.active
+			next := -1
+			if active < r.concurrency && r.budget.remaining() > joinRaceFallbackMinBudget {
+				for qi, idx := range r.queue {
+					if r.terminal[idx] {
+						continue
+					}
+					if nb, ok := r.notBefore[idx]; ok && time.Now().Before(nb) && r.launched[idx] > 0 {
+						continue
+					}
+					next = idx
+					r.queue = append(r.queue[:qi], r.queue[qi+1:]...)
+					break
+				}
+			}
 			r.mu.Unlock()
+			if next < 0 {
+				break
+			}
+			s.log.Infof("[PIPELINE:meet] session %s: join race %s launching into a free slot (round %d, budget left %s)",
+				s.ID, r.egresses[next].Name, r.launchedCount(next)+1, r.budget.remaining().Round(time.Second))
 			r.startCandidate(next, 0)
+			launched = true
+		}
+		if launched {
 			continue
 		}
+		r.mu.Lock()
+		active, queued := r.active, len(r.queue)
+		r.mu.Unlock()
 		if active == 0 {
-			return r.aggregateError()
+			// Nobody running: either every egress is terminal, the
+			// budget no longer fits a launch, or all queued egresses
+			// are cooling down — the last case waits for the cooldown
+			// only while budget remains.
+			if queued == 0 || r.budget.remaining() <= joinRaceFallbackMinBudget {
+				return r.aggregateError()
+			}
+			if !r.anyLaunchableSoon() {
+				return r.aggregateError()
+			}
 		}
-		// Wake on candidate changes, session cancel, or just past the
-		// shared deadline (candidate loops end themselves at the
-		// deadline; the grace covers a navigate still unwinding).
-		wait := r.budget.remaining() + 30*time.Second
-		if wait < time.Second {
-			wait = time.Second
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-r.changed:
-			timer.Stop()
-		case <-s.ctx.Done():
-			timer.Stop()
-		case <-timer.C:
-			// Past budget + grace with candidates still alive: they are
-			// stuck in CDP, not joining. Close them and report the
-			// timeout with whatever each last said.
+		// Wake on candidate changes, session cancel, or a short tick.
+		// The tick is load-bearing: the shared deadline EXTENDS when a
+		// candidate first waits for the host, so a timer computed once
+		// from the initial budget killed s-147e0c79's race at
+		// budget+grace despite the host patience. Only past the
+		// CURRENT deadline + grace are candidates stuck.
+		if r.budget.remaining() < -30*time.Second {
 			s.log.Warnf("[PIPELINE:meet] session %s: join race past budget+grace; closing stuck candidate(s)", s.ID)
 			r.teardownAll()
 			if w := r.winner.Load(); w >= 0 {
@@ -677,7 +826,38 @@ func (r *joinRace) run() error {
 			}
 			return r.aggregateError()
 		}
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-r.changed:
+			timer.Stop()
+		case <-s.ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
+}
+
+func (r *joinRace) launchedCount(idx int) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.launched[idx]
+}
+
+// anyLaunchableSoon reports whether a queued egress becomes launchable
+// (cooldown expiry) before the budget stops fitting a launch.
+func (r *joinRace) anyLaunchableSoon() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, idx := range r.queue {
+		if r.terminal[idx] {
+			continue
+		}
+		nb := r.notBefore[idx]
+		if nb.IsZero() || time.Until(nb) < r.budget.remaining()-joinRaceFallbackMinBudget {
+			return true
+		}
+	}
+	return false
 }
 
 // finishWin installs the winner as the session browser and waits (bounded)
@@ -687,14 +867,19 @@ func (r *joinRace) finishWin(w int) error {
 	r.mu.Lock()
 	cands := append([]*joinCandidate(nil), r.cands...)
 	r.mu.Unlock()
-	var winner *joinCandidate
+	r.mu.Lock()
+	winner := r.winnerCand
+	r.mu.Unlock()
 	for _, c := range cands {
-		if c.idx == w {
-			winner = c
-		} else {
-			c.cancel()
-			go c.closeBrowser()
+		if c == winner {
+			continue
 		}
+		if winner == nil && c.idx == w {
+			winner = c
+			continue
+		}
+		c.cancel()
+		go c.closeBrowser()
 	}
 	// Queued fallbacks that never launched are simply not needed.
 	for i := range r.egresses {
@@ -784,8 +969,18 @@ func (r *joinRace) aggregateError() error {
 	r.mu.Unlock()
 	byIdx := map[int]*joinCandidate{}
 	for _, c := range cands {
-		byIdx[c.idx] = c
+		byIdx[c.idx] = c // latest instance per egress
 	}
+	r.mu.Lock()
+	lastErr := make(map[int]error, len(r.lastErr))
+	for k, v := range r.lastErr {
+		lastErr[k] = v
+	}
+	launched := make(map[int]int, len(r.launched))
+	for k, v := range r.launched {
+		launched[k] = v
+	}
+	r.mu.Unlock()
 	parts := make([]string, 0, len(r.egresses))
 	anyTimeout := false
 	for i, e := range r.egresses {
@@ -798,6 +993,9 @@ func (r *joinRace) aggregateError() error {
 			c.mu.Lock()
 			err := c.err
 			c.mu.Unlock()
+			if err == nil || errors.Is(err, errJoinCandidateYield) {
+				err = lastErr[i]
+			}
 			if err != nil && strings.Contains(err.Error(), "timed out") {
 				anyTimeout = true
 			}
@@ -809,6 +1007,9 @@ func (r *joinRace) aggregateError() error {
 			}
 			if st.Attempts > 0 {
 				summary += fmt.Sprintf(", %d re-entry attempts", st.Attempts)
+			}
+			if launched[i] > 1 {
+				summary += fmt.Sprintf(", %d rounds", launched[i])
 			}
 			parts = append(parts, fmt.Sprintf("%s: %s", e.Name, summary))
 		}
@@ -844,12 +1045,18 @@ func (s *Session) runJoinRace(egresses []JoinEgress) error {
 		s.mgr.meetCfg.JoinParallel, len(egresses), joinRaceAvailMB(),
 		s.mgr.meetCfg.JoinMemoryReserveMB, s.mgr.meetCfg.JoinCandidateMemoryMB)
 	r := &joinRace{
-		s:           s,
-		egresses:    egresses,
-		budget:      newJoinBudget(s.mgr.meetCfg, time.Now()),
-		concurrency: concurrency,
-		stagger:     stagger,
-		changed:     make(chan struct{}, 1),
+		s:             s,
+		egresses:      egresses,
+		budget:        newJoinRaceBudget(s.mgr.meetCfg, time.Now()),
+		concurrency:   concurrency,
+		stagger:       stagger,
+		changed:       make(chan struct{}, 1),
+		lastErr:       map[int]error{},
+		terminal:      map[int]bool{},
+		launched:      map[int]int{},
+		notBefore:     map[int]time.Time{},
+		yieldAttempts: joinRaceYieldAttempts,
+		yieldAfter:    joinRaceYieldAfter,
 	}
 	r.winner.Store(-1)
 	return r.run()
@@ -961,7 +1168,7 @@ func (s *Session) refreshJoinRaceDetail() {
 	for i, c := range s.joinRace {
 		parts[i] = c.Name + " " + c.State
 		switch c.State {
-		case joinCandBlocked, joinCandLobby, joinCandBotcheck:
+		case joinCandBlocked, joinCandRetry, joinCandLobby, joinCandBotcheck:
 			waiting = true
 		}
 	}
