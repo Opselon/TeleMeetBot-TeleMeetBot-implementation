@@ -699,8 +699,11 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Meet.CaptureSource) == "" {
 		problems = append(problems, "meet.capture_source is empty")
 	}
-	if len(c.Meet.JoinEgresses) > 6 {
-		problems = append(problems, "meet.join_egresses must list at most 6 egresses")
+	// The pool may be large (prod races 16 Psiphon exits): candidates
+	// rotate through join_parallel slots, so pool size costs no extra
+	// RAM. Cap only guards against a runaway generated config.
+	if len(c.Meet.JoinEgresses) > 32 {
+		problems = append(problems, "meet.join_egresses must list at most 32 egresses")
 	}
 	joinNames := map[string]bool{}
 	joinProxies := map[string]bool{}

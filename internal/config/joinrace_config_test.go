@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -47,6 +48,28 @@ func TestJoinEgressesValidation(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("validation missing %q: %v", want, err)
 		}
+	}
+	// Regression (2026-12-31 failed deploy): the prod pool lists 16
+	// exits; the old cap of 6 rejected it at startup. 16 must pass,
+	// 33 must still be refused.
+	c = base()
+	for i := 0; i < 16; i++ {
+		c.Meet.JoinEgresses = append(c.Meet.JoinEgresses, JoinEgressConfig{
+			Name:  fmt.Sprintf("E%02d", i),
+			Proxy: fmt.Sprintf("socks5://172.17.0.1:%d", 40001+i),
+		})
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("16-egress pool invalid: %v", err)
+	}
+	for i := 16; i < 33; i++ {
+		c.Meet.JoinEgresses = append(c.Meet.JoinEgresses, JoinEgressConfig{
+			Name:  fmt.Sprintf("E%02d", i),
+			Proxy: fmt.Sprintf("socks5://172.17.0.1:%d", 40001+i),
+		})
+	}
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "at most 32") {
+		t.Fatalf("33-egress pool err = %v", err)
 	}
 	// Explicit stagger 0 is valid (launch all at once).
 	c = base()
