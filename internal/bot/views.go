@@ -236,6 +236,45 @@ func joinRaceLine(st engine.Status) string {
 	if len(st.JoinRace) == 0 {
 		return ""
 	}
+	// Large pools render compactly: tried X/Y, active candidates by name,
+	// blocked/queued as counts — never 16 countries on the card.
+	if len(st.JoinRace) > 6 {
+		tried, blocked, queued, failed := 0, 0, 0, 0
+		var active []string
+		for _, c := range st.JoinRace {
+			switch c.State {
+			case "queued":
+				queued++
+			case "blocked", "blocked (retry later)", "botcheck":
+				blocked++
+				tried++
+			case "failed", "closed", "skipped":
+				failed++
+				tried++
+			default:
+				icon := "⏳"
+				if c.State == "joined" {
+					icon = "✅"
+				} else if c.State == "lobby" {
+					icon = "🛎"
+				}
+				active = append(active, icon+" "+esc(c.Name)+" "+esc(c.State))
+				tried++
+			}
+		}
+		parts := []string{fmt.Sprintf("tried %d/%d", tried, len(st.JoinRace))}
+		parts = append(parts, active...)
+		if blocked > 0 {
+			parts = append(parts, fmt.Sprintf("⛔ %d blocked", blocked))
+		}
+		if failed > 0 {
+			parts = append(parts, fmt.Sprintf("❌ %d failed", failed))
+		}
+		if queued > 0 {
+			parts = append(parts, fmt.Sprintf("▫️ %d queued", queued))
+		}
+		return "🏁 <b>Join race:</b> " + strings.Join(parts, " · ") + "\n"
+	}
 	parts := make([]string, len(st.JoinRace))
 	for i, c := range st.JoinRace {
 		icon := "⏳"

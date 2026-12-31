@@ -44,11 +44,20 @@ import (
 // Slot rotation (s-147e0c79): with parallel=2 and four egresses, FR+DE
 // held both slots guest-blocked for the whole budget and NL/GB never
 // launched. A blocked candidate therefore YIELDS its slot after a few
-// re-entry attempts (or ~45s blocked) whenever another egress is
-// queued: its browser closes, the next egress launches, and the yielded
-// egress rejoins the back of the queue for a later round. The race
-// cycles through ALL configured egresses, revisiting earlier ones,
-// while budget remains — no egress starves unlaunched.
+// re-entry attempts whenever another egress is queued: its browser
+// closes, the next egress launches, and the yielded egress rejoins the
+// back of the queue for a later round. The race cycles through ALL
+// configured egresses, revisiting earlier ones, while budget remains —
+// no egress starves unlaunched.
+//
+// Pool expansion (s-c9eb8959, 2026-12-31): four exits were all
+// guest-blocked for rounds before DE finally joined ~5.5m in; Google's
+// guest verdict is per exit IP and intermittent, so the pool is now
+// ~16 Psiphon country exits. Blocked is an instant per-IP verdict, so
+// yield is fast (2 re-entry attempts / 25s blocked): measured candidate
+// cycles were ~30-40s at the old 3/45s rule, i.e. 16 exits over 2 slots
+// ≈ 4-5m per round; the faster yield brings a full round to ~3m, inside
+// the admit patience, with later rounds revisiting earlier exits.
 //
 // Concurrency is capped by available memory as well as configuration: one
 // headful Meet prejoin Chromium measured ~520 MiB PSS on the production
@@ -113,10 +122,10 @@ const (
 	joinRaceLoserWait = 20 * time.Second
 	// joinRaceYieldAttempts: blocked re-entry reloads after which a
 	// candidate yields its slot to a queued egress.
-	joinRaceYieldAttempts = 3
+	joinRaceYieldAttempts = 2
 	// joinRaceYieldAfter: continuous blocked time after which a
 	// candidate yields even with fewer reloads.
-	joinRaceYieldAfter = 45 * time.Second
+	joinRaceYieldAfter = 25 * time.Second
 	// joinRaceRetryCooldown paces relaunch of a candidate that failed
 	// non-terminally (launch error, botcheck) so rotation cannot hot-loop.
 	joinRaceRetryCooldown = 20 * time.Second
@@ -1151,10 +1160,53 @@ func stripStageTag(detail string) string {
 	return detail
 }
 
+// joinRaceSummary renders the race compactly for large pools: active and
+// decisive candidates by name, the rest as counts — "tried 9/16 ·
+// CH trying · NL trying · 7 blocked · 7 queued". Small pools (<=6) keep
+// the per-country list. Words change only on state changes, so the 15s
+// card throttle is never fighting this line.
+func joinRaceSummary(cands []JoinCandidateStatus) string {
+	if len(cands) <= 6 {
+		parts := make([]string, len(cands))
+		for i, c := range cands {
+			parts[i] = c.Name + " " + c.State
+		}
+		return strings.Join(parts, " · ")
+	}
+	tried, blocked, queued, failed := 0, 0, 0, 0
+	var active []string
+	for _, c := range cands {
+		switch c.State {
+		case joinCandQueued:
+			queued++
+		case joinCandBlocked, joinCandRetry, joinCandBotcheck:
+			blocked++
+			tried++
+		case joinCandFailed, joinCandClosed, joinCandSkipped:
+			failed++
+			tried++
+		default: // launching/trying/prejoin/joining/lobby/joined
+			active = append(active, c.Name+" "+c.State)
+			tried++
+		}
+	}
+	parts := []string{fmt.Sprintf("tried %d/%d", tried, len(cands))}
+	parts = append(parts, active...)
+	if blocked > 0 {
+		parts = append(parts, fmt.Sprintf("%d blocked", blocked))
+	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", failed))
+	}
+	if queued > 0 {
+		parts = append(parts, fmt.Sprintf("%d queued", queued))
+	}
+	return strings.Join(parts, " · ")
+}
+
 // refreshJoinRaceDetail renders the aggregated race line as the session
-// detail: "[4/6] Join race: FR blocked · DE trying · NL queued". The words
-// change only on candidate state changes (attempt counters stay off the
-// detail), so the 15s card throttle is never fighting this line.
+// detail: "[4/6] Join race: FR blocked · DE trying · NL queued" (compact
+// summary for large pools, see joinRaceSummary).
 func (s *Session) refreshJoinRaceDetail() {
 	s.joinRaceDetailMu.Lock()
 	defer s.joinRaceDetailMu.Unlock()
@@ -1163,10 +1215,9 @@ func (s *Session) refreshJoinRaceDetail() {
 		s.mu.RUnlock()
 		return
 	}
-	parts := make([]string, len(s.joinRace))
+	summary := joinRaceSummary(s.joinRace)
 	waiting := false
-	for i, c := range s.joinRace {
-		parts[i] = c.Name + " " + c.State
+	for _, c := range s.joinRace {
 		switch c.State {
 		case joinCandBlocked, joinCandRetry, joinCandLobby, joinCandBotcheck:
 			waiting = true
@@ -1182,7 +1233,7 @@ func (s *Session) refreshJoinRaceDetail() {
 	if cur := s.snapshotState(); IsTerminalState(cur) || cur == StateAdmitted || cur == StateSharing || cur == StateStreaming {
 		return
 	}
-	s.setState(state, "[4/6] Join race: "+strings.Join(parts, " · "))
+	s.setState(state, "[4/6] Join race: "+summary)
 }
 
 // openDeferredMedia opens the media tab in the join-race winner after
