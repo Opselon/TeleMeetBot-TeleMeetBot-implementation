@@ -52,3 +52,27 @@ func TestJoinRaceCardRotationLine(t *testing.T) {
 		}
 	}
 }
+
+func TestJoinRaceCardLargePoolCompacts(t *testing.T) {
+	names := []string{"CH", "NL", "FR", "BE", "DE", "PL", "AT", "SE", "GB", "DK", "CZ", "FI", "IE", "ES", "CA", "NO"}
+	st := engine.Status{ID: "s-pool", State: engine.StateWaitingForAdmission}
+	for i, n := range names {
+		state := "queued"
+		switch {
+		case i < 7:
+			state = "blocked (retry later)"
+		case i < 9:
+			state = "trying"
+		}
+		st.JoinRace = append(st.JoinRace, engine.JoinCandidateStatus{Name: n, State: state})
+	}
+	line := joinRaceLine(st)
+	for _, want := range []string{"tried 9/16", "SE trying", "GB trying", "⛔ 7 blocked", "▫️ 7 queued"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("compact line missing %q: %s", want, line)
+		}
+	}
+	if strings.Contains(line, "NO queued") || strings.Count(line, "·") > 5 {
+		t.Fatalf("line not compact: %s", line)
+	}
+}
