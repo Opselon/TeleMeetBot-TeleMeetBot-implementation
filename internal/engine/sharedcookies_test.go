@@ -80,19 +80,21 @@ func TestCookieParamsFromJarRules(t *testing.T) {
 type fakeCDPClient struct{ set int }
 
 func (f *fakeCDPClient) Call(_ context.Context, _, method string, params interface{}) ([]byte, error) {
-	if method != "Network.setCookies" {
+	var cookies []*proto.NetworkCookieParam
+	switch req := params.(type) {
+	case proto.NetworkSetCookies:
+		cookies = req.Cookies
+	case proto.StorageSetCookies:
+		cookies = req.Cookies
+	default:
 		return []byte(`{}`), nil
 	}
-	req, ok := params.(proto.NetworkSetCookies)
-	if !ok {
-		return nil, errors.New("unexpected params")
-	}
-	for _, c := range req.Cookies {
+	for _, c := range cookies {
 		if c.Name == "POISON" {
 			return nil, errors.New("Invalid cookie fields")
 		}
 	}
-	f.set += len(req.Cookies)
+	f.set += len(cookies)
 	return []byte(`{}`), nil
 }
 
@@ -226,6 +228,12 @@ func TestIntegrationSharedCookiesInjectAndPersist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
 	ok, bad := injectCookies(b, params)
 	if ok != 4 || bad != 0 {
 		t.Fatalf("inject ok=%d bad=%d, want 4/0", ok, bad)
@@ -239,6 +247,7 @@ func TestIntegrationSharedCookiesInjectAndPersist(t *testing.T) {
 	}
 	profileDir := filepath.Join(profileRoot, "42")
 	release()
+	released = true
 	if _, err := os.Stat(profileDir); err != nil {
 		t.Fatalf("persistent profile must survive close: %v", err)
 	}

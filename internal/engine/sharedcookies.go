@@ -169,21 +169,35 @@ func (m *Manager) loadSharedCookies() ([]*proto.NetworkCookieParam, error) {
 	return params, nil
 }
 
-// injectCookies sets params on a CDP client (browser or page). The
-// batch is tried first; Chromium rejects a batch wholesale when any
-// single cookie is invalid, so on batch failure each cookie is retried
-// individually and only the truly invalid ones are dropped. Returns
-// (injected, rejected) counts — never values.
+// injectCookies sets params on a CDP client (browser or page).
+//
+// Endpoint matters: Network.setCookies needs a PAGE session — on the
+// browser endpoint it rejects every cookie (proven by the integration
+// test: ok=0 bad=4), which is why candidate-level injection never
+// landed. Storage.setCookies is the browser-context API and works on
+// both. So: Storage batch first, Network batch as fallback, then
+// per-cookie retries on both — Chromium rejects a batch wholesale when
+// any single cookie is invalid ("Invalid cookie fields"), and one bad
+// cookie must not drop the whole jar. Returns (injected, rejected)
+// counts — never values.
 func injectCookies(client proto.Client, params []*proto.NetworkCookieParam) (int, int) {
 	if len(params) == 0 || client == nil {
 		return 0, 0
+	}
+	if err := (proto.StorageSetCookies{Cookies: params}).Call(client); err == nil {
+		return len(params), 0
 	}
 	if err := (proto.NetworkSetCookies{Cookies: params}).Call(client); err == nil {
 		return len(params), 0
 	}
 	ok, bad := 0, 0
 	for _, p := range params {
-		if err := (proto.NetworkSetCookies{Cookies: []*proto.NetworkCookieParam{p}}).Call(client); err != nil {
+		one := []*proto.NetworkCookieParam{p}
+		if err := (proto.StorageSetCookies{Cookies: one}).Call(client); err == nil {
+			ok++
+			continue
+		}
+		if err := (proto.NetworkSetCookies{Cookies: one}).Call(client); err != nil {
 			bad++
 			continue
 		}
