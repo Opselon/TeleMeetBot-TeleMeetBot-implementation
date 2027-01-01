@@ -46,7 +46,9 @@ func TestLoadCookiesFileParsesNetscapeFormat(t *testing.T) {
 		if c.Value != v {
 			t.Fatalf("cookie %q = %q, want %q", c.Name, c.Value, v)
 		}
-		if c.Domain != "youtube.com" && c.Domain != "google.com" {
+		// Leading dot preserved: these are subdomain-scope cookies and
+		// the CDP conversion relies on the distinction.
+		if c.Domain != ".youtube.com" && c.Domain != ".google.com" {
 			t.Fatalf("domain %q", c.Domain)
 		}
 	}
@@ -157,5 +159,38 @@ func TestYTDLOmitsCookiesWhenUnconfigured(t *testing.T) {
 		if a == "--cookies" {
 			t.Fatal("an unconfigured jar must not reach the argv")
 		}
+	}
+}
+
+// TestLoadCookiesFileSharedSessionFields pins the fields the shared
+// cookie session depends on: #HttpOnly_ lines are parsed (they carry
+// the session cookies), expiry is kept, host-only vs subdomain scope
+// is preserved, and include-subdomains=TRUE gains the leading dot.
+func TestLoadCookiesFileSharedSessionFields(t *testing.T) {
+	p := writeJar(t, "# Netscape HTTP Cookie File\n"+
+		"#HttpOnly_.google.com\tTRUE\t/\tTRUE\t1999999999\tSID\thttp-only-value\n"+
+		"meet.google.com\tFALSE\t/\tTRUE\t0\t__Host-1PLSID\thost-only\n"+
+		"google.com\tTRUE\t/\tFALSE\t1999999999\tPREF\tsubdomains\n")
+	cs, err := LoadCookiesFile(p)
+	if err != nil {
+		t.Fatalf("LoadCookiesFile: %v", err)
+	}
+	if len(cs) != 3 {
+		t.Fatalf("parsed %d cookies, want 3", len(cs))
+	}
+	byName := map[string]int{}
+	for i, c := range cs {
+		byName[c.Name] = i
+	}
+	sid := cs[byName["SID"]]
+	if !sid.HttpOnly || sid.Domain != ".google.com" || sid.Expires.Unix() != 1999999999 {
+		t.Fatalf("SID = %+v, want HttpOnly .google.com with expiry", sid)
+	}
+	host := cs[byName["__Host-1PLSID"]]
+	if host.Domain != "meet.google.com" || !host.Expires.IsZero() {
+		t.Fatalf("__Host- = %+v, want host-only session cookie", host)
+	}
+	if pref := cs[byName["PREF"]]; pref.Domain != ".google.com" {
+		t.Fatalf("PREF domain = %q, want .google.com (include-subdomains)", pref.Domain)
 	}
 }

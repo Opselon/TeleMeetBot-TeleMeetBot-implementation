@@ -97,6 +97,14 @@ func FromConfig(c *config.Config) (BrowserConfig, MediaOptions, MeetOptions) {
 	if c.Browser.DiskCache == nil || *c.Browser.DiskCache {
 		b.CacheDir = filepath.Join(c.Paths.DataDir, "browser-cache")
 	}
+	// Shared cookie session: a configured jar implies a persistent
+	// Chromium profile, or the signed-in session the jar seeds would
+	// be thrown away with each temp profile. Default the root under
+	// the data dir (preserved across deploys); an explicit
+	// browser.profile_dir always wins.
+	if strings.TrimSpace(b.ProfileDir) == "" && strings.TrimSpace(c.Download.CookiesFile) != "" && strings.TrimSpace(c.Paths.DataDir) != "" {
+		b.ProfileDir = filepath.Join(c.Paths.DataDir, "browser-profiles")
+	}
 	m := MediaOptions{
 		DefaultVolume:      c.Media.DefaultVolume,
 		DefaultSpeed:       c.Media.DefaultSpeed,
@@ -118,9 +126,9 @@ func FromConfig(c *config.Config) (BrowserConfig, MediaOptions, MeetOptions) {
 		DownloadAllowXcode: c.Download.AllowTranscode,
 		DownloadProxy:      downloadProxyFor(c),
 		DownloadFallbacks:  downloadFallbacksFor(c),
-		// The authenticated cookie jar for YouTube's account gate. See
-		// DownloadConfig.CookiesFile: it is the only ladder-independent
-		// answer to "Sign in to confirm you're not a bot".
+		// The shared cookie jar: yt-dlp --cookies AND the Chromium
+		// signed-in session for Meet + the media tab. See
+		// DownloadConfig.CookiesFile.
 		DownloadCookies: c.Download.CookiesFile,
 		MediaEgresses:   mediaEgresses(c),
 
