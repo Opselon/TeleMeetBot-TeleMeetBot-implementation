@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -57,7 +58,7 @@ func (s *Server) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		GuestName: req.GuestName,
 		AudioLang: req.AudioLang,
 	}
-	sess, err := s.deps.Engine.Start(r.Context(), er)
+	sess, err := s.deps.Engine.Start(context.Background(), er) // session outlives the HTTP request
 	if err != nil {
 		s.log.Warnf("[PIPELINE:dashboard] start failed: %v", err)
 		s.writeErr(w, http.StatusInternalServerError, "start failed: %v", err)
