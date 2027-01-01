@@ -42,6 +42,15 @@ type launchOptions struct {
 	// datacenter IP for the watch page exactly as it does for the innertube
 	// API). Empty keeps browser.Proxy as configured.
 	mediaProxy string
+	// keepProfile marks userData as a persistent profile: close must NOT
+	// delete it (cookies/storage/Google sign-in survive to the next
+	// session), and stale Singleton* locks from a crashed Chromium are
+	// cleared before launch.
+	keepProfile bool
+	// profileLease is the manager lease key for a persistent profile
+	// (the dir itself); released when the browser closes so a later
+	// session of the same owner can claim it again.
+	profileLease string
 }
 
 // detectProxy resolves the proxy for a browser launch. Resolution order:
@@ -284,6 +293,15 @@ func launchBrowser(opts launchOptions, log Logger) (*rod.Browser, func(), error)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, nil, err
 		}
+		if opts.keepProfile {
+			// A crashed/killed Chromium leaves SingletonLock behind and
+			// the next launch on the same profile refuses or hangs.
+			// The manager lease guarantees no live browser of ours owns
+			// this dir, so the locks are stale by construction.
+			for _, name := range []string{"SingletonLock", "SingletonCookie", "SingletonSocket"} {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
+		}
 		l.UserDataDir(dir)
 	}
 
@@ -328,7 +346,7 @@ func launchBrowser(opts launchOptions, log Logger) (*rod.Browser, func(), error)
 			case <-ctx.Done():
 			}
 			l.Kill()
-			if dir != "" {
+			if dir != "" && !opts.keepProfile {
 				_ = os.RemoveAll(dir)
 			}
 		})

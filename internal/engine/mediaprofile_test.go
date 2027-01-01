@@ -67,28 +67,41 @@ func TestApplyPersistentProfileUsesOwnerKey(t *testing.T) {
 		MeetOptions{GuestName: "T"},
 		dummyLogger{},
 	)
-	mgr.mu.Lock()
-	mgr.profileOwnerKey = mgr.cleanProfileOwner("5094837833")
-	mgr.mu.Unlock()
-
 	opts := launchOptions{browser: mgr.browserCfg}
-	mgr.applyPersistentProfile(&opts)
+	if !mgr.applyPersistentProfile(&opts, "5094837833", "") {
+		t.Fatal("persistent profile must apply with root + owner")
+	}
+	if !opts.keepProfile || opts.profileLease != opts.userData {
+		t.Fatalf("keepProfile/lease not set: %+v", opts)
+	}
+	mgr.releaseProfileLease(opts)
 	want := filepath.Join(root, "5094837833")
 	if opts.userData != want {
 		t.Fatalf("launch userData = %q, want the owner profile %q", opts.userData, want)
 	}
 
-	// No owner (fresh manager) and the temp profile must survive untouched.
+	// No owner falls back to the shared profile (the cookie jar is the
+	// operator's one account).
 	mgr2 := NewManager(
 		BrowserConfig{PerSession: true, ProfileDir: root},
 		MediaOptions{},
 		MeetOptions{GuestName: "T"},
 		dummyLogger{},
 	)
-	opts2 := launchOptions{browser: mgr2.browserCfg, userData: "/tmp/profile-x"}
-	mgr2.applyPersistentProfile(&opts2)
-	if opts2.userData != "/tmp/profile-x" {
-		t.Fatalf("persistent profile must not overwrite an explicit profile when no owner is set, got %q", opts2.userData)
+	opts2 := launchOptions{browser: mgr2.browserCfg}
+	if !mgr2.applyPersistentProfile(&opts2, "", "") {
+		t.Fatal("empty owner must resolve to the shared profile")
+	}
+	if want := filepath.Join(root, "shared"); opts2.userData != want {
+		t.Fatalf("shared profile = %q, want %q", opts2.userData, want)
+	}
+	mgr2.releaseProfileLease(opts2)
+
+	// No profile root = historical throwaway temp profile, untouched.
+	mgr3 := NewManager(BrowserConfig{PerSession: true}, MediaOptions{}, MeetOptions{}, dummyLogger{})
+	opts3 := launchOptions{browser: mgr3.browserCfg, userData: "/tmp/profile-x"}
+	if mgr3.applyPersistentProfile(&opts3, "5094837833", "") || opts3.userData != "/tmp/profile-x" {
+		t.Fatalf("no root must keep temp profile, got %+v", opts3)
 	}
 }
 

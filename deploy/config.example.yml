@@ -27,10 +27,11 @@ browser:
   extra_args: []
   user_agent: ""
   proxy: ""
-  # Per-USER Chromium profile root (<profile_dir>/<owner>/). Cookies, local
-  # storage and a Google sign-in then survive across sessions, so Google's CDN
-  # and Meet see a browser with history instead of a new one. One directory per
-  # user, never shared. Empty keeps the throwaway per-session profile.
+  # Persistent Chromium profile root (<profile_dir>/<owner>/, join-race
+  # candidates <owner>-<egress>/). Cookies, local storage and the Google
+  # sign-in survive across sessions. Empty + download.cookies_file set
+  # defaults to <data_dir>/browser-profiles; empty without a jar keeps
+  # the throwaway per-session profile.
   profile_dir: ""
 
 media:
@@ -57,9 +58,10 @@ download:
   allow_transcode: true
   proxy: ""
   fallback_proxies: []
-  # Netscape cookie jar for YouTube's account gate ("Sign in to confirm
-  # you're not a bot"). bot check is an ACCOUNT gate, not a network one:
-  # no egress answers it. Export the jar from a logged-in browser.
+  # SHARED cookie session: one Netscape jar (e.g. /data/cookies.txt,
+  # 0600) for yt-dlp AND Chromium — Meet joins signed-in instead of as a
+  # host-gated guest, YouTube clears its account gate. Export from a
+  # signed-in browser. Rejected/expired jar = guest fallback, not failure.
   cookies_file: ""
 
 meet:

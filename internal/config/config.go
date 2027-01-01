@@ -93,15 +93,21 @@ type DownloadConfig struct {
 	// difference between a dead session and a working one. Empty keeps the
 	// historical single-proxy behaviour.
 	FallbackProxies []string `yaml:"fallback_proxies"`
-	// CookiesFile is a Netscape-format cookie jar handed to yt-dlp with
-	// --cookies. It is the supported way past YouTube's account gate
-	// ("Sign in to confirm you're not a bot"): that challenge is an ACCOUNT
-	// gate, not an IP gate, so no egress on the ladder answers it. An
-	// operator exports a cookie jar from a logged-in browser and points
-	// this key at it. File must be readable by the container user.
-	// NOTE: a connected Google Account does NOT unlock YouTube — the bot's
-	// OAuth tokens authenticate the user to Google APIs and Google
-	// prohibits turning them into youtube.com session cookies.
+	// CookiesFile is the SHARED cookie session: one Netscape-format jar
+	// (e.g. /data/cookies.txt) handed to yt-dlp with --cookies AND
+	// injected via CDP into every Chromium (join-race candidates before
+	// Meet loads, the session browser, the media tab), so Meet joins
+	// signed-in instead of as a host-gated guest and YouTube clears its
+	// account gate. Both gates follow the ACCOUNT, not the IP, so no
+	// egress on the ladder answers them. Export the jar from a
+	// signed-in browser; file must be readable by the container user
+	// (0600 recommended — values are session secrets, never logged).
+	// Setting it also defaults browser.profile_dir to
+	// <data_dir>/browser-profiles so the seeded sign-in persists.
+	// A jar Google rejects degrades to the guest join, never a failure.
+	// NOTE: a connected Google Account does NOT unlock YouTube/Meet —
+	// OAuth tokens authenticate to Google APIs and Google prohibits
+	// turning them into browser session cookies.
 	CookiesFile string `yaml:"cookies_file"`
 }
 

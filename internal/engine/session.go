@@ -187,8 +187,17 @@ type Session struct {
 	// expiryWarned avoids repeating the "media expired" notice on the card.
 	expiryWarned bool
 
-	// googleCookies holds authenticated Google account cookies injected for this session.
+	// googleCookies holds authenticated Google account cookies injected
+	// for this session: per-request cookies when supplied, otherwise the
+	// shared jar (download.cookies_file) loaded by Start.
 	googleCookies []*proto.NetworkCookieParam
+	// sharedCookies marks googleCookies as coming from the operator's
+	// shared jar, so logs/errors can name the right remedy (re-export
+	// cookies_file) and the guest fallback is explicit.
+	sharedCookies bool
+	// owner is the sanitised profile owner key (Telegram user id from
+	// the bot; "" -> the shared profile).
+	owner string
 	// guestNameOverride optionally replaces the default Meet guest name.
 	guestNameOverride string
 
@@ -851,7 +860,7 @@ func (s *Session) run() {
 		s.browser = b
 		s.mu.Unlock()
 	} else {
-		b, release, err := s.mgr.acquireBrowser()
+		b, release, err := s.mgr.acquireBrowserFor(s.owner)
 		if err != nil {
 			s.setError(fmt.Errorf("start chromium: %w", err))
 			return
@@ -868,13 +877,8 @@ func (s *Session) run() {
 	s.mu.Lock()
 	br := s.browser
 	s.mu.Unlock()
-	if len(s.googleCookies) > 0 && br != nil {
-		s.log.Infof("[PIPELINE:googleauth] session %s: injecting %d Google session cookies into browser context", s.ID, len(s.googleCookies))
-		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(br); err != nil {
-			s.log.Warnf("[PIPELINE:googleauth] session %s: inject cookies into browser: %v", s.ID, err)
-		} else {
-			s.log.Infof("[PIPELINE:googleauth] session %s: successfully injected %d Google cookies", s.ID, len(s.googleCookies))
-		}
+	if br != nil {
+		s.injectSharedCookies(br, "session browser")
 	}
 
 	// Skippable ads: the monitor watches the media tab from the moment it
@@ -1967,42 +1971,27 @@ func (s *Session) openMedia() error {
 	return nil
 }
 
-// injectYouTubeCookies loads the configured download.cookies_file jar and
-// sets it on p. The watch page faces the same YouTube account gate as
-// yt-dlp, so the tab must carry the same authenticated session the
-// extractor uses. Nil cookies (no jar configured) is a no-op.
+// injectYouTubeCookies sets the shared jar on the media tab. The watch
+// page faces the same YouTube account gate as yt-dlp, so the tab must
+// carry the same authenticated session the extractor uses — and in
+// race mode the winning browser already carries it from the candidate
+// injection, so this is a cheap re-assert. Conversion/injection rules
+// (per-cookie fallback, __Host-/__Secure- handling) live in
+// sharedcookies.go; the historical single batch was rejected wholesale
+// by Chromium ("Invalid cookie fields") and dropped the whole jar.
 func (s *Session) injectYouTubeCookies(p *rod.Page) error {
 	if s.mgr == nil {
 		return nil
 	}
-	cookies, err := s.mgr.YouTubeCookies()
-	if err != nil {
-		return err
-	}
-	if len(cookies) == 0 {
-		return nil
-	}
-	params := make([]*proto.NetworkCookieParam, 0, len(cookies))
-	for _, c := range cookies {
-		domain := c.Domain
-		if domain != "" && !strings.HasPrefix(domain, ".") {
-			// CDP treats a leading dot as "include subdomains"; the
-			// Netscape column already said which it is, and a bare host
-			// here would limit the cookie to exactly that host.
-			domain = "." + domain
+	if len(s.googleCookies) == 0 {
+		params, err := s.mgr.loadSharedCookies()
+		if err != nil {
+			return err
 		}
-		params = append(params, &proto.NetworkCookieParam{
-			Name:   c.Name,
-			Value:  c.Value,
-			Domain: domain,
-			Path:   c.Path,
-			Secure: c.Secure,
-		})
+		s.googleCookies = params
+		s.sharedCookies = len(params) > 0
 	}
-	if err := (proto.NetworkSetCookies{Cookies: params}).Call(p); err != nil {
-		return fmt.Errorf("set cookies: %w", err)
-	}
-	s.log.Infof("[PIPELINE:googleauth] session %s: injected %d YouTube session cookies into media tab", s.ID, len(params))
+	s.injectSharedCookies(p, "media tab")
 	return nil
 }
 
@@ -2039,11 +2028,12 @@ func (s *Session) openMeetOn(b *rod.Browser, ctx context.Context, report func(st
 	if _, err := p.EvalOnNewDocument(meetPeerHookJS()); err != nil {
 		s.log.Warnf("[PIPELINE:publish] session %s: install publisher hook: %v", s.ID, err)
 	}
-	if len(s.googleCookies) > 0 {
-		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(p); err != nil {
-			s.log.Warnf("[PIPELINE:googleauth] session %s: inject cookies into meet tab: %v", s.ID, err)
-		}
-	}
+	// Before Meet navigates: the tab must already carry the signed-in
+	// session, or Google serves the guest host gate and only a reload
+	// could recover. (Race candidates also inject at browser level
+	// right after launch; this covers the legacy browser and any
+	// re-entry page.)
+	s.injectSharedCookies(p, "meet tab")
 	if err := p.Timeout(60 * time.Second).Navigate(s.MeetURL); err != nil {
 		return p, time.Time{}, fmt.Errorf("load meet link: %w", err)
 	}
@@ -2186,6 +2176,13 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 	// maxSigninClicks the dialog is declared stuck and the join fails fast.
 	var signinSince time.Time
 	signinClicks := 0
+
+	// Shared-cookie verdict, logged once per join loop: Google's own
+	// prejoin screen is the ground truth for whether the injected
+	// session was accepted. No guest-name field = signed in; a
+	// sign-in dialog / name field = cookies not accepted on this
+	// egress and the guest fallback is running.
+	authVerdictLogged := false
 
 	// Blocked-page observation: the last blocked excerpt and whether any
 	// blocked page actually said the meeting hadn't started. The timeout
@@ -2433,9 +2430,12 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 			// stage's cadence until the gate lifts or the deadline hits.
 			if s.meetSignInGateOn(j.page) {
 				if len(s.googleCookies) > 0 {
-					return errors.New("Google account cookies were rejected or expired; please re-export and update via /account")
+					// Guest fallback cannot pass a sign-in-only gate on
+					// THIS egress; other egresses may still accept the
+					// shared session (joinErrTerminal rotates this).
+					return errors.New("Google account cookies were rejected or expired on this egress and guest fallback cannot pass a sign-in-only meeting; re-export download.cookies_file from a signed-in browser")
 				}
-				return errors.New("this meeting only allows signed-in Google accounts to join; TeleMeetBot joins as a guest only (add your Google account in /account)")
+				return errors.New("this meeting only allows signed-in Google accounts to join; no shared cookie jar is configured (set download.cookies_file to a Netscape jar exported from a signed-in browser)")
 			}
 			resetClick()
 			extendWaitForHost()
@@ -2543,6 +2543,10 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 			if signinSince.IsZero() {
 				signinSince = time.Now()
 			}
+			if len(s.googleCookies) > 0 && !authVerdictLogged {
+				authVerdictLogged = true
+				log.Warnf("[PIPELINE:googleauth] session %s: shared cookies not accepted on this egress (sign-in dialog shown); guest fallback: continuing as guest", s.ID)
+			}
 			j.report(StateJoining, "[4/6] Google asks how to join — continuing as a guest…")
 			clicked := s.clickContinueAsGuestOn(j.page)
 			signinClicks++
@@ -2588,6 +2592,18 @@ func (s *Session) joinMeetingOn(j *meetJoiner) error {
 			// page with no name field at all (knock-only prejoin) is not
 			// a fill failure and still clicks.
 			filled, namePresent := s.fillGuestNameDetailedOn(j.page)
+			if len(s.googleCookies) > 0 && !authVerdictLogged {
+				switch {
+				case s.meetSignedInOn(j.page):
+					authVerdictLogged = true
+					log.Infof("[PIPELINE:googleauth] session %s: signed-in verified on Meet prejoin (account chrome present); joining with the shared Google account", s.ID)
+				case namePresent:
+					authVerdictLogged = true
+					log.Warnf("[PIPELINE:googleauth] session %s: prejoin asks for a guest name and shows no account; shared session not accepted on this egress, guest fallback running", s.ID)
+				}
+				// Neither signal: inconclusive prejoin variant, keep
+				// probing on the next iteration instead of guessing.
+			}
 			// The Join button gates entry too: verify it is actually
 			// clickable after the fill before any click is attempted.
 			joinPresent, joinEnabled := s.joinNowEnabledOn(j.page)

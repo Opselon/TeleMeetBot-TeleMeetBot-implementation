@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/go-rod/rod"
-	"github.com/go-rod/rod/lib/proto"
 )
 
 // Parallel join race.
@@ -528,7 +527,10 @@ func (r *joinRace) shouldYieldFor(idx int) bool {
 
 // joinErrTerminal classifies errors no other egress or later round can
 // fix (the meeting itself refuses guests / demands sign-in). Everything
-// else (launch failure, botcheck, blocked yield) rotates.
+// else (launch failure, botcheck, blocked yield) rotates — including
+// "cookies were rejected": Google may refuse the shared session from
+// one exit IP and accept it from another, so that candidate rotates
+// and the guest fallback on other egresses still gets its chance.
 func joinErrTerminal(err error) bool {
 	if err == nil {
 		return false
@@ -536,7 +538,7 @@ func joinErrTerminal(err error) bool {
 	msg := err.Error()
 	for _, frag := range []string{
 		"refuses guest entry", "cannot join this meeting",
-		"only allows signed-in", "cookies were rejected",
+		"only allows signed-in",
 		"sign-in dialog would not dismiss",
 		"never offered a clickable Join", "ignored every Join click",
 	} {
@@ -646,18 +648,25 @@ func (r *joinRace) runCandidate(c *joinCandidate) error {
 	}
 	s := r.s
 	s.setJoinCandidate(c.idx, joinCandLaunching, "launching Chromium via "+c.egress.Name)
-	dir, err := tempProfileDir()
-	if err != nil {
-		return fmt.Errorf("candidate %s profile: %w", c.egress.Name, err)
-	}
 	cfg := s.mgr.browserCfg
 	cfg.Proxy = c.egress.Proxy
 	// The egress list exists to route MEET through each candidate's exit
 	// IP; a candidate that bypassed its proxy for meet.google.com would
 	// race the host IP against itself.
 	cfg.MeetViaProxy = true
-	cfg.ProfileDir = ""
-	opts := launchOptions{browser: cfg, meet: s.mgr.meetCfg, forMeet: true, userData: dir}
+	opts := launchOptions{browser: cfg, meet: s.mgr.meetCfg, forMeet: true}
+	// Persistent profile per owner+egress (see applyPersistentProfile):
+	// parallel candidates cannot share one user-data-dir, but each
+	// egress keeps its own signed-in profile across sessions/rounds.
+	// The historical code forced a throwaway temp profile here, so the
+	// shared cookie session had nowhere to persist.
+	if !s.mgr.applyPersistentProfile(&opts, s.owner, c.egress.Name) {
+		dir, err := tempProfileDir()
+		if err != nil {
+			return fmt.Errorf("candidate %s profile: %w", c.egress.Name, err)
+		}
+		opts.userData = dir
+	}
 	var cacheDir string
 	if s.mgr.cachePool != nil {
 		if d, cerr := s.mgr.cachePool.acquire(); cerr == nil {
@@ -670,16 +679,20 @@ func (r *joinRace) runCandidate(c *joinCandidate) error {
 		if cacheDir != "" && s.mgr.cachePool != nil {
 			s.mgr.cachePool.release(cacheDir)
 		}
-		_ = os.RemoveAll(dir)
+		s.mgr.releaseProfileLease(opts)
+		if !opts.keepProfile && opts.userData != "" {
+			_ = os.RemoveAll(opts.userData)
+		}
 		return fmt.Errorf("candidate %s launch chromium: %w", c.egress.Name, err)
 	}
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
-			closeFn() // closes Chromium, kills the tree, removes the profile
+			closeFn() // closes Chromium; removes temp profile, keeps persistent
 			if cacheDir != "" && s.mgr.cachePool != nil {
 				s.mgr.cachePool.release(cacheDir)
 			}
+			s.mgr.releaseProfileLease(opts)
 		})
 	}
 	c.setBrowser(b, release)
@@ -687,11 +700,10 @@ func (r *joinRace) runCandidate(c *joinCandidate) error {
 		c.closeBrowser()
 		return c.ctx.Err()
 	}
-	if len(s.googleCookies) > 0 {
-		if err := (proto.NetworkSetCookies{Cookies: s.googleCookies}).Call(b); err != nil {
-			s.log.Warnf("[PIPELINE:googleauth] session %s: candidate %s inject cookies: %v", s.ID, c.egress.Name, err)
-		}
-	}
+	// Shared cookie session: inject BEFORE the Meet tab exists, so the
+	// first Meet navigation already carries the signed-in account on
+	// this egress instead of the guest host gate.
+	s.injectSharedCookies(b, "candidate "+c.egress.Name)
 	report := func(state, detail string) {
 		s.reportJoinCandidate(c.idx, state, detail)
 	}
